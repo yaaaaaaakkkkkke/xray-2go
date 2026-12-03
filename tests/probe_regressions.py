@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-from pathlib import Path
+import ctypes
+import fcntl
+import os
 import re
+import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, suppress
+from pathlib import Path
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -111,6 +116,8 @@ def test_uninstall_restarts_after_state_removed_and_blocks_update():
         set -e
         check_root() { :; }
         platform_detect_init() { detected=1; }
+        _G_INIT_SYS=openrc
+        rc-service() { return 1; }
         _svc_stop_and_disable() { :; }
         fw_force_cleanup() { :; }
         lifecycle_rollback_sysctl() { :; }
@@ -120,9 +127,13 @@ def test_uninstall_restarts_after_state_removed_and_blocks_update():
         }
     '''
     stages = (
-        r'''mkdir -p "$WORK_DIR" "$(dirname "$SELF_DEST")"
+        r'''mkdir -p "$WORK_DIR" "$(dirname "$SELF_DEST")" "$_CERT_DIR/unowned.fixture.invalid"
+        printf keep > "$_CERT_DIR/unowned.fixture.invalid/fullchain.pem"
         printf '{}' > "$STATE_FILE"
-        touch "$SELF_DEST"
+        cp ./xray_2go.sh "$SELF_DEST"
+        _G_INIT_SYS=openrc
+        mkdir -p "$_SVC_OPENRC_DIR"
+        _svc_tpl_xray_openrc > "$_SVC_OPENRC_DIR/$_SVC_XRAY"
         _svc_remove_units() { return 1; }
         if module_xray_uninstall; then exit 41; fi
         [[ -e $_UNINSTALL_PENDING && ! -e $STATE_FILE && -e $SELF_DEST ]]
@@ -134,9 +145,11 @@ def test_uninstall_restarts_after_state_removed_and_blocks_update():
         [[ -e $_UNINSTALL_PENDING && ! -e $STATE_FILE && ! -e $PLUGIN_DIR &&
             ! -e $WORK_DIR/unexpected-preflight && ! -e $WORK_DIR/unexpected-plugins ]]
         ''',
-        r'''_svc_remove_units() { [[ ${detected:-} == 1 ]]; }
+        r'''_G_INIT_SYS=openrc
+        _svc_remove_units() { [[ ${detected:-} == 1 ]]; }
         main <<< 1
         [[ ! -e $_UNINSTALL_PENDING && ! -e $STATE_FILE && ! -e $SELF_DEST ]]
+        [[ $(<"$_CERT_DIR/unowned.fixture.invalid/fullchain.pem") == keep ]]
         ''',
     )
     with XraySandbox() as sandbox:
@@ -146,6 +159,120 @@ def test_uninstall_restarts_after_state_removed_and_blocks_update():
                 capture_output=True, text=True, timeout=15, check=False,
             )
             assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _probe_uninstall_finalization_retry(sandbox, fail_at, caught_signal="", expected_rc=1):
+    work = sandbox.root / "etc/xray2go"
+    work.mkdir(parents=True)
+    pending = work / ".uninstall_pending"
+    pending.touch()
+    config = work / "config.json"
+    config.write_text("fixture config\n")
+    independent = work / "plugins/custom.sh"
+    independent.parent.mkdir()
+    independent.write_text("# independent plugin\n")
+
+    entry = sandbox.root / "usr/local/bin/xray2go"
+    backup = entry.with_suffix(".bak")
+    shortcut = entry.with_name("s")
+    entry.parent.mkdir(parents=True)
+    # Keep the real ownership signature and main() dispatch; install only sandbox stubs.
+    footer = '    main "$@"\nfi\n'
+    assert TEXT.endswith(footer)
+    installed = TEXT[:-len(footer)] + '    source "$X2G_TEST_ROOT/uninstall-hooks.sh" || exit 90\n' + footer
+    entry.write_text(installed, encoding="utf-8")
+    entry.chmod(0o755)
+    backup.write_text(installed, encoding="utf-8")
+    shortcut.symlink_to(entry.name)
+
+    trace = sandbox.root / "unlink.trace"
+    startup = sandbox.root / "unexpected-startup"
+    (sandbox.root / "uninstall-hooks.sh").write_text(r'''
+        [[ ${X2G_TEST_MODE:-0} == 1 && $0 == "$SELF_DEST" ]] || exit 91
+        printf 'EXECUTED_ENTRY=%s\n' "$0"
+        check_root() { :; }
+        platform_detect_init() { _G_INIT_SYS=openrc; }
+        rc-service() { [[ $2 == status ]] || exit 92; return 1; }
+        fw_force_cleanup() { :; }
+        lifecycle_rollback_sysctl() { :; }
+        lifecycle_rollback_hosts() { :; }
+        prompt() { IFS= read -r "$2"; }
+        platform_preflight() { printf 'preflight\n' >> "$X2G_TEST_ROOT/unexpected-startup"; return 93; }
+        st_init() { printf 'state\n' >> "$X2G_TEST_ROOT/unexpected-startup"; return 93; }
+        plugin_refresh_runtime() { printf 'plugin\n' >> "$X2G_TEST_ROOT/unexpected-startup"; return 93; }
+        rm() {
+            local target
+            case "${!#}" in
+                "$_UNINSTALL_PENDING") target=pending ;;
+                "$SELF_DEST") target=entry ;;
+                *) command rm "$@"; return $? ;;
+            esac
+            if flock -n "$_LOCK_FILE" true; then exit 94; fi
+            printf '%s\n' "$target" >> "$X2G_TEST_ROOT/unlink.trace"
+            if [[ $target == "$FAIL_AT" ]]; then
+                [[ -n $CAUGHT_SIGNAL ]] || return 1
+                command rm "$@" || return 95
+                kill -s "$CAUGHT_SIGNAL" "$BASHPID"
+                # Model rm being interrupted just after unlinking the final entry.
+                [[ $target != entry ]]
+                return $?
+            fi
+            command rm "$@"
+        }
+    ''', encoding="utf-8")
+
+    env = sandbox.environment()
+    env.pop("BASH_ENV", None)
+
+    def launch(failure, sig):
+        return subprocess.run(
+            [str(entry)], cwd=sandbox.root, env={**env, "FAIL_AT": failure, "CAUGHT_SIGNAL": sig},
+            input="1\ny\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=15, check=False,
+        )
+
+    failed = launch(fail_at, caught_signal)
+    assert failed.returncode == expected_rc, failed.stdout
+    assert f"EXECUTED_ENTRY={entry}" in failed.stdout and "检测到未完成卸载" in failed.stdout, failed.stdout
+    if fail_at == "entry" and caught_signal:
+        assert trace.read_text().splitlines() == ["pending", "entry"], failed.stdout
+        assert not pending.exists() and not entry.exists(), failed.stdout
+        assert not startup.exists() and independent.read_text() == "# independent plugin\n"
+        return
+    assert entry.is_file() and os.access(entry, os.X_OK), f"Lost executable retry entry:\n{failed.stdout}"
+    assert pending.is_file(), f"Lost pending marker:\n{failed.stdout}"
+    assert entry.read_text(encoding="utf-8") == installed
+    assert not config.exists() and not backup.exists() and not shortcut.is_symlink()
+    attempts = ["pending"] if fail_at == "pending" else ["pending", "entry"]
+    assert trace.read_text().splitlines() == attempts, failed.stdout
+    if not caught_signal:
+        assert any("重试" in line and str(entry) in line for line in failed.stdout.splitlines()), failed.stdout
+    assert not startup.exists()
+
+    retry = launch("", "")
+    assert retry.returncode == 0, retry.stdout
+    assert f"EXECUTED_ENTRY={entry}" in retry.stdout and "检测到未完成卸载" in retry.stdout, retry.stdout
+    assert "xray2go 卸载完成" in retry.stdout and not startup.exists(), retry.stdout
+    assert trace.read_text().splitlines() == attempts + ["pending", "entry"], retry.stdout
+    assert not pending.exists() and not entry.exists()
+    assert independent.read_text() == "# independent plugin\n"
+
+
+def test_uninstall_pending_unlink_failure_keeps_executable_retry_entry():
+    with XraySandbox() as sandbox:
+        _probe_uninstall_finalization_retry(sandbox, "pending")
+
+
+def test_uninstall_entry_unlink_failure_restores_pending_for_executable_retry():
+    with XraySandbox() as sandbox:
+        _probe_uninstall_finalization_retry(sandbox, "entry")
+
+
+def test_uninstall_defers_signals_during_final_unlinks():
+    for caught_signal, expected_rc in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+        for target in ("pending", "entry"):
+            with XraySandbox() as sandbox:
+                _probe_uninstall_finalization_retry(sandbox, target, caught_signal, expected_rc)
 
 
 def test_openrc_hosts_patch_only_adds_and_removes_exact_marked_entries():
@@ -188,53 +315,476 @@ def test_config_hash_is_written_only_after_confirmed_service_health():
     ''')
 
 
-def test_runtime_script_update_installs_and_runs_main_branch():
-    out = run_bash(r'''
-        source ./xray_2go.sh
-        mkdir -p "$(dirname "${SELF_DEST}")" "${WORK_DIR}"
-        printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "${SELF_DEST}"
-        printf '%s\n' '{"custom_plugin":{"enabled":true}}' > "${STATE_FILE}"
-        curl() {
-            local target="" url=""
-            while [ "$#" -gt 0 ]; do
-                case "$1" in
-                    -o) target="$2"; shift ;;
-                    https://*) url="$1" ;;
-                esac
-                shift
-            done
-            [ "$url" = 'https://raw.githubusercontent.com/Luckylos/xray-2go/main/xray_2go.sh' ] || return 1
-            cat > "$target" <<'NEW_SCRIPT'
-#!/usr/bin/env bash
-set -eu
-[ "$0" = "$X2G_TEST_ROOT/usr/local/bin/xray2go" ]
-[ -x "$0" ]
-[ "$(readlink -f "$X2G_TEST_ROOT/usr/local/bin/s")" = "$0" ]
-grep -qx 'exit 0' "$0.bak"
-grep -Fxq '{"custom_plugin":{"enabled":true}}' "$X2G_TEST_ROOT/etc/xray2go/state.json"
-printf '%s\n' 'new menu loaded'
-NEW_SCRIPT
+# Candidates keep the real main/handshake code; only host-facing startup and dispatch
+# are replaced. All fixture files and commands stay inside XraySandbox.
+_SCRIPT_UPDATE_FIXTURE = r'''
+    source ./xray_2go.sh
+    mkdir -p "$(dirname "$SELF_DEST")" "$WORK_DIR"
+    printf 'current\n' > "$SELF_DEST"
+    printf 'previous\n' > "$SELF_DEST.bak"
+    cp -p "$SELF_DEST" "$WORK_DIR/expected-current"
+    cp -p "$SELF_DEST.bak" "$WORK_DIR/expected-backup"
+    curl() {
+        local url=''
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -o) local target="$2"; shift ;;
+                https://*) url="$1" ;;
+            esac
+            shift
+        done
+        [[ $url == https://raw.githubusercontent.com/Luckylos/xray-2go/main/xray_2go.sh ]] || return 1
+        python3 - "$target" "$WORK_DIR/candidate-hooks" <<'CANDIDATE'
+import sys
+from pathlib import Path
+text = Path('xray_2go.sh').read_text()
+entry = 'if [ "${BASH_SOURCE[0]}" = "$0" ]; then\n    main "$@"\nfi\n'
+assert text.endswith(entry)
+Path(sys.argv[1]).write_text(text[:-len(entry)] + Path(sys.argv[2]).read_text() + '\n' + entry)
+CANDIDATE
+    }
+'''
+
+
+def test_runtime_script_update_startup_failure_restores_publication():
+    for existing_shortcut in (False, True):
+        out = run_bash(_SCRIPT_UPDATE_FIXTURE + (
+            'ln -s "$SELF_DEST" "$SHORTCUT"\n' if existing_shortcut else ''
+        ) + r'''
+            cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() { printf 'preflight\n' >> "$WORK_DIR/events"; return 42; }
+st_init() { printf 'unexpected-state\n' >> "$WORK_DIR/events"; return 0; }
+plugin_refresh_runtime() { printf 'unexpected-plugins\n' >> "$WORK_DIR/events"; return 0; }
+cli_dispatch() { printf 'unexpected-menu\n' >> "$WORK_DIR/events"; return 0; }
+HOOKS
+            if module_config_update_shortcut; then exit 81; fi
+            cmp "$SELF_DEST" "$WORK_DIR/expected-current" || exit 82
+            cmp "$SELF_DEST.bak" "$WORK_DIR/expected-backup" || exit 83
+            [[ $(<"$WORK_DIR/events") == preflight ]] || exit 84
+            printf 'startup rollback passed\n'
+        ''' + (
+            '[[ $(readlink "$SHORTCUT") == "$SELF_DEST" ]] || exit 85\n'
+            if existing_shortcut else '[[ ! -e $SHORTCUT && ! -L $SHORTCUT ]] || exit 86\n'
+        ))
+        assert 'startup rollback passed' in out, out
+
+
+def test_runtime_script_update_early_rollback_failure_blocks_old_menu():
+    result = run_bash_result(_SCRIPT_UPDATE_FIXTURE + r'''
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() { return 42; }
+cli_dispatch() { echo 'unexpected new menu'; }
+HOOKS
+        rm() {
+            if [[ ${@: -1} == "$SHORTCUT" ]]; then
+                if command flock -n "$_LOCK_FILE" true; then return 91; fi
+                : > "$WORK_DIR/rollback-failed-under-lock"
+                return 92
+            fi
+            command rm "$@"
         }
-        module_dispatch config update_shortcut || exit 1
-        echo 'old menu resumed'
+        ( module_config_update_shortcut; echo 'old menu resumed' )
+        rc=$?
+        [[ -f $WORK_DIR/rollback-failed-under-lock && -L $SHORTCUT ]] || exit 81
+        cmp "$SELF_DEST" "$WORK_DIR/expected-current" || exit 82
+        cmp "$SELF_DEST.bak" "$WORK_DIR/expected-backup" || exit 83
+        compgen -G "${SELF_DEST%/*}/.xray2go-update.*" >/dev/null || exit 84
+        command flock -n "$_LOCK_FILE" true || exit 85
+        exit "$rc"
     ''')
-    assert_true('new menu loaded' in out and 'old menu resumed' not in out, out)
+    assert 'old menu resumed' not in result.stdout and 'unexpected new menu' not in result.stdout, result.stdout
+    assert result.returncode == 42, result.stdout
+    assert '更新恢复或清理失败，请检查暂存目录' in result.stdout, result.stdout
+
+
+def test_runtime_script_update_unlock_failure_rolls_back_under_original_lock():
+    out = run_bash(_SCRIPT_UPDATE_FIXTURE + r'''
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() { :; }
+st_init() { :; }
+plugin_refresh_runtime() {
+    trap '
+        [[ -L $SHORTCUT ]] && cmp -s "$SELF_DEST.bak" "$WORK_DIR/expected-current" &&
+            printf "stopped before rollback\n" > "$WORK_DIR/stopped"
+        exit 143
+    ' TERM
+    printf '%s\n' "$BASHPID" > "$WORK_DIR/candidate-pid"
+}
+cli_dispatch() { echo 'unexpected new menu'; }
+HOOKS
+        flock() {
+            if [[ $* == '-u 9' && ! -e $WORK_DIR/unlock-failed ]]; then
+                if compgen -G "${SELF_DEST%/*}/.xray2go-update.*" >/dev/null; then
+                    : > "$WORK_DIR/staged-at-unlock"
+                fi
+                : > "$WORK_DIR/unlock-failed"
+                return 74
+            fi
+            command flock "$@"
+        }
+        rm() {
+            if [[ ${@: -1} == "$SHORTCUT" ]]; then
+                if command flock -n "$_LOCK_FILE" true; then return 91; fi
+                [[ -f $WORK_DIR/stopped ]] || return 92
+                : > "$WORK_DIR/rolled-back-under-lock"
+            fi
+            command rm "$@"
+        }
+        ( module_config_update_shortcut; rc=$?; echo "old menu resumed: $rc" )
+        [[ -f $WORK_DIR/staged-at-unlock && -f $WORK_DIR/rolled-back-under-lock ]] || exit 81
+        ! kill -0 "$(<"$WORK_DIR/candidate-pid")" 2>/dev/null || exit 82
+        cmp "$SELF_DEST" "$WORK_DIR/expected-current" || exit 83
+        cmp "$SELF_DEST.bak" "$WORK_DIR/expected-backup" || exit 84
+        [[ ! -e $SHORTCUT && ! -L $SHORTCUT ]] || exit 85
+        ! compgen -G "${SELF_DEST%/*}/.xray2go-update.*" || exit 86
+        command flock -n "$_LOCK_FILE" true || exit 87
+    ''')
+    assert 'old menu resumed: 74' in out and 'unexpected new menu' not in out, out
+    assert '已回滚' in out, out
+
+
+def test_runtime_script_update_gate_preparation_failure_restores_publication():
+    out = run_bash(_SCRIPT_UPDATE_FIXTURE + r'''
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() { :; }
+st_init() { :; }
+plugin_refresh_runtime() { mv -- "$_LOCK_FILE" "$_LOCK_FILE.parked"; }
+cli_dispatch() { echo 'unexpected new menu'; }
+HOOKS
+        ( module_config_update_shortcut; rc=$?; echo "old menu resumed: $rc" )
+        [[ -f $_LOCK_FILE.parked ]] || exit 81
+        cmp "$SELF_DEST" "$WORK_DIR/expected-current" || exit 82
+        cmp "$SELF_DEST.bak" "$WORK_DIR/expected-backup" || exit 83
+        [[ ! -e $SHORTCUT && ! -L $SHORTCUT ]] || exit 84
+        ! compgen -G "${SELF_DEST%/*}/.xray2go-update.*" || exit 85
+    ''')
+    assert 'old menu resumed: 1' in out and 'unexpected new menu' not in out, out
+
+
+def test_runtime_script_update_release_preserves_successor_writes():
+    cases = (('gate_failure', 46), ('HUP', 129), ('INT', 130), ('TERM', 143), ('unknown', 75), ('unknown_term', 143))
+    for scenario, expected_rc in cases:
+        result = run_bash_result(_SCRIPT_UPDATE_FIXTURE + f'\nscenario={scenario}\n' + r'''
+            cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() { :; }
+st_init() { :; }
+plugin_refresh_runtime() { :; }
+flock() {
+    [[ $1 == -x && ! -e /proc/$BASHPID/fd/9 ]] || return 91
+    # Fixture barrier only: let an independent successor take the lock first.
+    for ((i=0; i<200; i++)); do
+        [[ ! -e $WORK_DIR/successor ]] || break
+        sleep .01
+    done
+    [[ -f $WORK_DIR/successor ]] || return 92
+    command flock "$@" || return 93
+    printf 'gate failed after successor\n' > "$WORK_DIR/gate-failed"
+    return 46
+}
+cli_dispatch() { echo 'unexpected new menu'; }
+HOOKS
+            flock() {
+                if [[ $* == '-u 9' ]]; then
+                    command flock "$@" || return
+                    command flock -nx "$_LOCK_FILE" bash --noprofile --norc -c '
+                        printf "successor script\n" > "$1"
+                        printf "successor backup\n" > "$1.bak"
+                        ln -sfn -- "successor shortcut" "$2"
+                        : > "$3/successor"
+                    ' _ "$SELF_DEST" "$SHORTCUT" "$WORK_DIR" || return 94
+                    case "$scenario" in
+                        gate_failure) : ;;
+                        unknown) return 75 ;;
+                        unknown_term) kill -TERM "$BASHPID"; return 75 ;;
+                        # Async Bash ignores direct INT; the foreground supervisor forwards TERM.
+                        INT) kill -INT "$supervisor"; sleep .1 ;;
+                        *) kill -s "$scenario" "$BASHPID" ;;
+                    esac
+                else
+                    command flock "$@"
+                fi
+            }
+            (
+                supervisor=$BASHPID
+                trap _trap_int INT
+                module_config_update_shortcut
+                echo 'old menu resumed'
+            )
+            rc=$?
+            [[ $(<"$SELF_DEST") == 'successor script' && $(<"$SELF_DEST.bak") == 'successor backup' &&
+                $(readlink "$SHORTCUT") == 'successor shortcut' ]] || exit 81
+            command flock -n "$_LOCK_FILE" true || exit 82
+            if [[ $scenario == gate_failure ]]; then
+                [[ $(<"$WORK_DIR/gate-failed") == 'gate failed after successor' ]] || exit 83
+            fi
+            shopt -s nullglob
+            stages=("${SELF_DEST%/*}"/.xray2go-update.*)
+            if [[ $scenario == unknown* ]]; then
+                [[ ${#stages[@]} == 1 ]] || exit 84
+                cmp "${stages[0]}/original" "$WORK_DIR/expected-current" || exit 85
+                cmp "${stages[0]}/saved-backup" "$WORK_DIR/expected-backup" || exit 86
+            else
+                [[ ${#stages[@]} == 0 ]] || exit 87
+            fi
+            exit "$rc"
+        ''')
+        assert result.returncode == expected_rc, (scenario, result.returncode, result.stdout)
+        assert 'old menu resumed' not in result.stdout and 'unexpected new menu' not in result.stdout, result.stdout
+        assert ('部署锁释放结果不明，未回滚；暂存目录已保留' in result.stdout) == scenario.startswith('unknown'), result.stdout
+
+
+def test_runtime_script_update_real_st_init_reuses_borrowed_lock():
+    out = run_bash(_SCRIPT_UPDATE_FIXTURE + r'''
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+crypto_gen_uuid() { printf '00000000-0000-4000-8000-000000000001\n'; }
+platform_preflight() { printf 'preflight\n' >> "$WORK_DIR/events"; }
+flock() {
+    if [[ $1 == -x ]]; then
+        [[ ! -e /proc/$BASHPID/fd/9 && /proc/$BASHPID/fd/$2 -ef $_LOCK_FILE ]] || return 98
+        command flock "$@" || return 99
+        if command flock -n "$_LOCK_FILE" true; then return 100; fi
+        printf '%s\n' "$2" > "$WORK_DIR/gate-fd"
+        printf 'gate\n' >> "$WORK_DIR/events"
+    elif [[ $1 == -u ]]; then
+        printf 'unexpected unlock\n' >> "$WORK_DIR/events"
+        return 91
+    else
+        command flock "$@"
+    fi
+}
+plugin_refresh_runtime() {
+    [[ -s $STATE_FILE ]] || return 92
+    command flock -n "$_LOCK_FILE" true && return 93
+    # An initialization descendant deliberately retains the borrowed description.
+    sleep 10 </dev/null >/dev/null 2>&1 &
+    borrowed_fd_pid=$!
+    trap 'kill -TERM "$borrowed_fd_pid" 2>/dev/null || :; wait "$borrowed_fd_pid" 2>/dev/null || :; _trap_exit' EXIT
+    printf 'plugins\n' >> "$WORK_DIR/events"
+}
+cli_dispatch() {
+    [[ -z $_TXN_LOCK_FD && ! -e /proc/$BASHPID/fd/9 &&
+       ! -e /proc/$BASHPID/fd/$(<"$WORK_DIR/gate-fd") &&
+       /proc/$borrowed_fd_pid/fd/9 -ef $_LOCK_FILE ]] || return 94
+    command flock -n "$_LOCK_FILE" true || return 95
+    [[ $(<"$WORK_DIR/events") == $'preflight\nplugins\ngate' ]] || return 96
+    [[ $(jq -r .uuid "$STATE_FILE") == 00000000-0000-4000-8000-000000000001 ]] || return 97
+    printf 'real state startup passed\n'
+}
+HOOKS
+        ( module_config_update_shortcut; exit 98 ) || exit $?
+    ''')
+    assert 'real state startup passed' in out, out
+
+
+def test_runtime_script_update_real_preflight_cancels_blocked_version():
+    script = _SCRIPT_UPDATE_FIXTURE + r'''
+        mkfifo "$WORK_DIR/version-fifo"
+        cat > "$XRAY_BIN" <<'CORE'
+#!/bin/bash
+[[ $1 == version ]] || exit 91
+cat "$X2G_TEST_ROOT/etc/xray2go/version-fifo" &
+printf '%s %s\n' "$BASHPID" "$!" > "$X2G_TEST_ROOT/etc/xray2go/version-pids"
+wait "$!"
+CORE
+        chmod 755 "$XRAY_BIN"
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_pkg_require() { :; }
+st_init() { exit 92; }
+plugin_refresh_runtime() { exit 93; }
+cli_dispatch() { exit 94; }
+HOOKS
+        module_config_update_shortcut
+    '''
+    with XraySandbox() as sandbox, _core_cancel_subreaper():
+        env = sandbox.environment()
+        env.pop('BASH_ENV', None)
+        work = sandbox.root / 'etc/xray2go'
+        install = sandbox.root / 'usr/local/bin'
+        with (sandbox.root / 'output').open('w+') as output:
+            proc = subprocess.Popen(
+                ['bash', '--noprofile', '--norc', '-c', script], cwd=ROOT, env=env,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            unrelated = subprocess.Popen(['sleep', '60'])
+            children = []
+            try:
+                deadline = time.monotonic() + 5
+                while not (work / 'version-pids').exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                output.seek(0)
+                assert (work / 'version-pids').exists(), output.read()
+                children = [int(pid) for pid in (work / 'version-pids').read_text().split()]
+                proc.send_signal(signal.SIGTERM)  # Only P; U/N must cancel the read-only task.
+                assert proc.wait(timeout=3) == 130
+                assert (install / 'xray2go').read_text() == 'current\n'
+                assert (install / 'xray2go.bak').read_text() == 'previous\n'
+                assert not (install / 's').exists() and not (install / 's').is_symlink()
+                assert not list(install.glob('.xray2go-update.*'))
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    for pid in children:
+                        with suppress(ChildProcessError):
+                            os.waitpid(pid, os.WNOHANG)
+                    if all(not Path(f'/proc/{pid}').exists() for pid in children):
+                        break
+                    time.sleep(.01)
+                assert all(not Path(f'/proc/{pid}').exists() for pid in children), children
+                assert unrelated.poll() is None
+                with work.with_suffix('.lock').open('w') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                unrelated.terminate()
+                unrelated.wait(timeout=5)
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+                for pid in children:
+                    with suppress(ChildProcessError):
+                        os.waitpid(pid, 0)
+
+
+def test_runtime_script_update_missing_dependency_refuses_install():
+    out = run_bash(_SCRIPT_UPDATE_FIXTURE + r'''
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+command() {
+    if [[ $1 == -v && $2 == curl ]]; then return 1; fi
+    builtin command "$@"
+}
+apt-get() { printf 'unexpected install\n' > "$WORK_DIR/installed"; return 1; }
+dnf() { apt-get "$@"; }
+yum() { apt-get "$@"; }
+apk() { apt-get "$@"; }
+st_init() { exit 92; }
+plugin_refresh_runtime() { exit 93; }
+cli_dispatch() { exit 94; }
+HOOKS
+        if module_config_update_shortcut; then exit 95; fi
+        [[ ! -e $WORK_DIR/installed ]] || exit 96
+        cmp "$SELF_DEST" "$WORK_DIR/expected-current" || exit 97
+        cmp "$SELF_DEST.bak" "$WORK_DIR/expected-backup" || exit 98
+        [[ ! -L $SHORTCUT ]] || exit 99
+
+        # Ordinary startup still uses the existing dependency installer; every
+        # package-manager command is a fixture function with no host effects.
+        installed=0
+        command() {
+            if [[ $1 == -v ]]; then
+                case "$2" in
+                    fixture-bin) [[ $installed == 1 ]]; return ;;
+                    apt-get) return 0 ;;
+                esac
+            fi
+            builtin command "$@"
+        }
+        apt-get() { [[ $* == 'install -y fixture-package' ]] || return 1; installed=1; }
+        platform_pkg_require fixture-package fixture-bin || exit 100
+        [[ $installed == 1 ]] || exit 101
+    ''')
+    assert '新版启动缺少依赖 curl' in out, out
+
+
+def test_runtime_script_update_installs_and_runs_main_branch():
+    result = run_bash_result(_SCRIPT_UPDATE_FIXTURE + r'''
+        printf '%s\n' '{"custom_plugin":{"enabled":true}}' > "$STATE_FILE"
+        printf ': > "$X2G_TEST_ROOT/bad-bash-env"\n' > "$WORK_DIR/bash-env"
+        export BASH_ENV="$WORK_DIR/bash-env"
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { [[ ! -e $X2G_TEST_ROOT/bad-bash-env ]] || exit 91; }
+platform_detect_init() { :; }
+_transaction_lock_acquire() { exit 92; }
+record_init() {
+    if flock -n "$_LOCK_FILE" true; then exit 94; fi
+    printf '%s:%s\n' "$BASHPID" "$1" >> "$WORK_DIR/events"
+}
+platform_preflight() { record_init preflight; }
+st_init() { record_init state; }
+plugin_refresh_runtime() { record_init plugins; }
+cli_dispatch() {
+    [[ "$0" == "$SELF_DEST" && -x "$0" ]] || exit 95
+    [[ $(readlink "$SHORTCUT") == xray2go ]] || exit 96
+    cmp "$SELF_DEST.bak" "$WORK_DIR/expected-current" || exit 97
+    grep -Fxq '{"custom_plugin":{"enabled":true}}' "$STATE_FILE" || exit 98
+    [[ $(<"$WORK_DIR/events") == "$BASHPID:preflight"$'\n'"$BASHPID:state"$'\n'"$BASHPID:plugins" ]] || exit 99
+    [[ ! -e /proc/$BASHPID/fd/9 ]] || exit 100
+    printf 'new menu loaded\n'
+    IFS= read -r choice && [[ $choice == 'menu input' ]] || exit 102
+    flock -n "$_LOCK_FILE" bash -c 'printf "concurrent backup\n" > "$1"' _ "$SELF_DEST.bak" || exit 103
+    return 37
+}
+HOOKS
+        ( module_dispatch config update_shortcut || :; echo 'old menu resumed' ) <<< 'menu input'
+        rc=$?
+        ! compgen -G "${SELF_DEST%/*}/.xray2go-update.*" || exit 101
+        [[ $(<"$SELF_DEST.bak") == 'concurrent backup' ]] || exit 104
+        grep -Fxq '# XRAY2GO_UPDATE_HANDSHAKE=2' "$SELF_DEST" || exit 105
+        [[ $(readlink "$SHORTCUT") == xray2go ]] || exit 106
+        exit "$rc"
+    ''')
+    assert result.returncode == 37, result.stdout
+    assert 'new menu loaded' in result.stdout and 'old menu resumed' not in result.stdout
+
+
+def test_runtime_script_update_rejects_missing_marker_and_early_exit():
+    run_bash(_SCRIPT_UPDATE_FIXTURE + r'''
+        set -e
+        curl() {
+            while [[ $1 != -o ]]; do shift; done
+            {
+                printf '#!/usr/bin/env bash\n'
+                if [[ $scenario == early_exit ]]; then printf '# XRAY2GO_UPDATE_HANDSHAKE=2\n'; fi
+                printf 'printf "%%s\\n" early > "$X2G_TEST_ROOT/executed"\nexit 0\n'
+            } > "$2"
+        }
+        mv() {
+            printf 'rename\n' >> "$WORK_DIR/renames"
+            command mv "$@"
+        }
+        for scenario in no_marker early_exit; do
+            if module_config_update_shortcut; then exit 81; fi
+            cmp "$SELF_DEST" "$WORK_DIR/expected-current"
+            cmp "$SELF_DEST.bak" "$WORK_DIR/expected-backup"
+            [[ ! -L $SHORTCUT ]]
+            if [[ $scenario == no_marker ]]; then
+                [[ ! -e $X2G_TEST_ROOT/executed && ! -e $WORK_DIR/renames ]]
+            else
+                [[ -s $X2G_TEST_ROOT/executed && -s $WORK_DIR/renames ]]
+            fi
+        done
+    ''')
 
 
 def test_runtime_script_update_restores_previous_backup_on_failure_and_signal():
     run_bash(r'''
         source ./xray_2go.sh
         set -e
-        mkdir -p "$(dirname "$SELF_DEST")"
+        mkdir -p "$(dirname "$SELF_DEST")" "$WORK_DIR"
         printf 'current\n' > "$SELF_DEST"
         printf 'previous\n' > "$SELF_DEST.bak"
         ln -s "$SELF_DEST" "$SHORTCUT"
+        control=$(mktemp -d "$X2G_TEST_ROOT/direct-handoff.XXXXXX")
         curl() {
             while [[ $1 != -o ]]; do shift; done
-            printf '#!/usr/bin/env bash\nexit 0\n' > "$2"
+            printf '#!/usr/bin/env bash\n# XRAY2GO_UPDATE_HANDSHAKE=2\nexit 0\n' > "$2"
         }
         mv() {
             if [[ ${@: -2:1} == */xray2go && ${@: -1} == "$SELF_DEST" ]]; then
+                printf '%s\n' "$scenario" >> "$X2G_TEST_ROOT/replace-events"
                 if [[ $scenario == replace ]]; then return 1; fi
                 command mv "$@" || return 1
                 if [[ $scenario == parent_term ]]; then
@@ -248,7 +798,7 @@ def test_runtime_script_update_restores_previous_backup_on_failure_and_signal():
             command mv "$@"
         }
         for scenario in replace INT TERM; do
-            if ( _install_main_script ); then exit 1; fi
+            if ( _install_main_script "$control" ); then exit 1; fi
             [[ $(<"$SELF_DEST") == current && $(<"$SELF_DEST.bak") == previous ]] || exit 1
         done
         (
@@ -257,7 +807,66 @@ def test_runtime_script_update_restores_previous_backup_on_failure_and_signal():
             module_config_update_shortcut
         ) && exit 1
         [[ $(<"$SELF_DEST") == current && $(<"$SELF_DEST.bak") == previous ]]
+        [[ $(<"$X2G_TEST_ROOT/replace-events") == $'replace\nINT\nTERM\nparent_term' ]]
     ''')
+
+
+def test_runtime_script_update_parent_term_waits_for_startup_to_stop():
+    script = _SCRIPT_UPDATE_FIXTURE + r'''
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() {
+    trap '
+        sleep .2
+        if grep -Fqx "# XRAY2GO_UPDATE_HANDSHAKE=2" "$SELF_DEST" &&
+           cmp -s "$SELF_DEST.bak" "$WORK_DIR/expected-current" && [ -L "$SHORTCUT" ]; then
+            printf "stopped before rollback\n" > "$WORK_DIR/child-stopped"
+        fi
+        exit 143
+    ' TERM
+    printf '%s\n' "$BASHPID" > "$WORK_DIR/started"
+    while :; do sleep .05; done
+}
+st_init() { exit 91; }
+plugin_refresh_runtime() { exit 92; }
+cli_dispatch() { exit 93; }
+HOOKS
+        module_config_update_shortcut
+    '''
+    with XraySandbox() as sandbox:
+        env = sandbox.environment()
+        env.pop('BASH_ENV', None)
+        work = sandbox.root / 'etc/xray2go'
+        install = sandbox.root / 'usr/local/bin'
+        with (sandbox.root / 'output').open('w+') as output:
+            proc = subprocess.Popen(
+                ['bash', '--noprofile', '--norc', '-c', script], cwd=ROOT, env=env,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            completed = False
+            try:
+                deadline = time.monotonic() + 5
+                while not (work / 'started').exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                output.seek(0)
+                assert (work / 'started').exists(), output.read()
+                assert (install / 's').is_symlink()
+                proc.send_signal(signal.SIGTERM)  # P only; U must forward to N and wait.
+                assert proc.wait(timeout=5) == 130
+                assert (work / 'child-stopped').read_text() == 'stopped before rollback\n'
+                assert (install / 'xray2go').read_text() == 'current\n'
+                assert (install / 'xray2go.bak').read_text() == 'previous\n'
+                assert not (install / 's').exists() and not (install / 's').is_symlink()
+                assert not list(install.glob('.xray2go-update.*'))
+                with work.with_suffix('.lock').open('w') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                completed = True
+            finally:
+                if not completed:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
 
 
 def test_argo_domain_probe_reports_http_and_obeys_total_budget():
@@ -286,7 +895,9 @@ def test_xray_core_upgrade_verifies_release_and_restores_running_core():
     result = run_bash_result(r'''
         source ./xray_2go.sh
         set -e
-        mkdir -p "$WORK_DIR"
+        _G_INIT_SYS=systemd
+        supervisor=$BASHPID
+        mkdir -p "$WORK_DIR" "$_SVC_OPENRC_DIR"
         fixture=$(mktemp -d "$WORK_DIR/fixture.XXXXXX")
         export fixture CONFIG_FILE
         printf 'existing config\n' > "$CONFIG_FILE"
@@ -334,6 +945,7 @@ PYZIP
             esac
         }
         prompt() {
+            [[ $BASHPID == "$supervisor" ]] && flock -n "$_LOCK_FILE" true || return 1
             printf 'confirm\n' >> "$fixture/events"
             if [ "$scenario" = concurrent ]; then
                 cp "$fixture/new" "$XRAY_BIN"
@@ -341,11 +953,41 @@ PYZIP
             fi
             printf -v "$2" '%s' "$answer"
         }
-        svc_exec() { [ "$1" = status ] && [ -e "$fixture/running" ]; }
-        svc_exec_mut() {
-            [ "$1" = restart ] || return 1
+        fake_status() {
+            if flock -n "$_LOCK_FILE" true; then
+                touch "$fixture/query-without-lock"
+                return 125
+            fi
+            if [ -n "${status_rc:-}" ]; then return "$status_rc"; fi
+            if [ -e "$fixture/running" ]; then return 0; fi
+            return 3
+        }
+        fake_restart() {
+            if flock -n "$_LOCK_FILE" true; then
+                touch "$fixture/restart-without-lock"
+                return 125
+            fi
             "$XRAY_BIN" version | awk '{print $2}' >> "$fixture/events"
             touch "$fixture/running"
+        }
+        systemctl() {
+            case "$*" in
+                'is-active --quiet xray2go') fake_status ;;
+                'show --property=LoadState --value xray2go.service')
+                    printf '%s\n' "${load_state:-loaded}" ;;
+                'show --property=ActiveState --value xray2go.service')
+                    [ "${active_state:-inactive}" != bus-error ] || return 1
+                    printf '%s\n' "${active_state:-inactive}" ;;
+                'restart xray2go') fake_restart ;;
+                *) return 125 ;;
+            esac
+        }
+        rc-service() {
+            case "$*" in
+                'xray2go status') fake_status ;;
+                'xray2go restart') fake_restart ;;
+                *) return 125 ;;
+            esac
         }
         svc_verify_health() {
             if "$XRAY_BIN" version | grep -qF 26.11.9; then
@@ -398,7 +1040,7 @@ PYZIP
 
         : > "$fixture/events"
         scenario=interrupted
-        if module_dispatch xray upgrade; then exit 1; fi
+        if module_dispatch xray upgrade; then exit 1; else test "$?" -eq 143 || exit 1; fi
         cmp "$XRAY_BIN" "$fixture/current"
         test "$(tail -n 2 "$fixture/events")" = $'26.11.9\n26.3.27'
 
@@ -416,6 +1058,44 @@ PYZIP
         cmp "$CONFIG_FILE" "$fixture/config"
         ! grep -Eq '^26\.' "$fixture/events" || exit 1
 
+        check_refused_status() {
+            cp -p "$fixture/current" "$XRAY_BIN"
+            : > "$fixture/events"
+            if module_dispatch xray upgrade; then
+                printf 'unexpected upgrade: init=%s rc=%s load=%s active=%s\n' \
+                    "$_G_INIT_SYS" "$status_rc" "${load_state:-loaded}" "${active_state:-inactive}"
+                return 1
+            fi
+            cmp "$XRAY_BIN" "$fixture/current" || return 1
+            ! grep -Eq '^26\.' "$fixture/events"
+        }
+        for status_rc in 1 4 126; do check_refused_status; done
+        status_rc=3
+        load_state=not-found check_refused_status
+        active_state=activating check_refused_status
+        active_state=bus-error check_refused_status
+
+        _G_INIT_SYS=openrc
+        # OpenRC 1 is not a stopped service, with or without an init script.
+        status_rc=1 check_refused_status
+        touch "$_SVC_OPENRC_DIR/$_SVC_XRAY"
+        status_rc=1 check_refused_status
+        status_rc=2 check_refused_status
+        : > "$fixture/events"
+        status_rc=3 module_dispatch xray upgrade
+        cmp "$XRAY_BIN" "$fixture/new"
+        test ! -e "$fixture/running"
+        ! grep -Eq '^26\.' "$fixture/events" || exit 1
+        cp -p "$fixture/current" "$XRAY_BIN"
+        touch "$fixture/running"
+        : > "$fixture/events"
+        status_rc=0 module_dispatch xray upgrade
+        cmp "$XRAY_BIN" "$fixture/new"
+        test "$(tail -n 1 "$fixture/events")" = 26.11.9
+        test ! -e "$fixture/query-without-lock" && test ! -e "$fixture/restart-without-lock"
+        test ! -e "$_XRAY_UPGRADE_ROLLBACK"
+        flock -n "$_LOCK_FILE" true
+
         rm "$XRAY_BIN" "$CONFIG_FILE"
         download_xray
         cmp "$XRAY_BIN" "$fixture/new"
@@ -429,6 +1109,749 @@ PYZIP
     assert 'CORE_UPGRADE_CHECKS_PASSED' in result.stdout
 
 
+_CORE_ROLLBACK_FIXTURE = r'''
+    source ./xray_2go.sh
+    set -e
+    _G_INIT_SYS=systemd
+    mkdir -p "$WORK_DIR"
+    old=v26.3.27 new=v26.11.9
+    record="$WORK_DIR/.xray-core-rollback"
+    events="$WORK_DIR/events"
+    make_core() {
+        printf '#!/bin/bash\ncase "$1" in version) echo "Xray %s" ;; -test) exit 0 ;; *) exit 1 ;; esac\n# %s\n' \
+            "${2#v}" "$3" > "$1"
+        chmod 755 "$1"
+    }
+    make_core "$WORK_DIR/old" "$old" original
+    make_core "$WORK_DIR/new" "$new" release
+    command cp -p "$WORK_DIR/old" "$XRAY_BIN"
+    printf 'existing config\n' > "$CONFIG_FILE"
+    : > "$WORK_DIR/running"
+    : > "$events"
+    curl() { printf 'unexpected curl\n' >> "$events"; return 125; }
+    _xray_latest_tag() { printf 'latest\n' >> "$events"; printf '%s' "$new"; }
+    _xray_stage_release() {
+        printf 'download\n' >> "$events"
+        command cp -p "$WORK_DIR/new" "$2/xray"
+    }
+    prompt() { printf 'prompt\n' >> "$events"; printf -v "$2" y; }
+    rc-service() { printf 'unexpected rc-service\n' >> "$events"; return 125; }
+    systemctl() {
+        printf 'systemctl %s\n' "$*" >> "$events"
+        case "$*" in
+            'is-active --quiet xray2go') [ -e "$WORK_DIR/running" ] || return 3 ;;
+            'show --property=LoadState --value xray2go.service') printf 'loaded\n' ;;
+            'show --property=ActiveState --value xray2go.service') printf 'inactive\n' ;;
+            'restart xray2go')
+                if cmp -s "$XRAY_BIN" "$WORK_DIR/old" && [ "$scenario" = restart-service ]; then return 1; fi
+                : > "$WORK_DIR/running" ;;
+            *) return 125 ;;
+        esac
+    }
+    svc_verify_health() {
+        printf 'observe\n' >> "$events"
+        if cmp -s "$XRAY_BIN" "$WORK_DIR/new" || [ "$scenario" = verify-service ]; then
+            rm -f "$WORK_DIR/running"
+            return 1
+        fi
+    }
+    mv() {
+        local src=${*: -2:1} dest=${*: -1}
+        if [[ $dest == "$record" || $dest == "$XRAY_BIN" ]] && command flock -n "$_LOCK_FILE" true; then
+            printf 'mutation without lock\n' >> "$events"
+            return 125
+        fi
+        if [[ $src == */previous && ( $scenario == restore-binary || $scenario == update-and-restore ) ]]; then return 1; fi
+        if [[ $src == */xray && $scenario == replace-mv ]]; then return 1; fi
+        if [[ $dest == "$record" ]]; then
+            if [[ $scenario == initial-record || ( $scenario == update-* && -f $record ) ]]; then return 1; fi
+        elif [[ $src == */xray && $dest == "$XRAY_BIN" ]]; then
+            jq -e --arg stage "${src%/xray}" --arg work "$WORK_DIR/" '
+                .stage == ($stage | ltrimstr($work)) and .phase == "replace-pending"
+            ' "$record" >/dev/null || return 125
+        fi
+        command mv "$@"
+    }
+    rm() {
+        if [[ ${*: -1} == "$record" ]]; then
+            if command flock -n "$_LOCK_FILE" true; then return 125; fi
+            if [[ $scenario == clear-record && -f $record ]]; then return 1; fi
+        fi
+        command rm "$@"
+    }
+'''
+
+
+def test_xray_core_upgrade_blocks_after_incomplete_rollback():
+    for phase in ('restore-binary', 'restart-service', 'verify-service'):
+        result = run_bash_result(f'scenario={phase}\n' + _CORE_ROLLBACK_FIXTURE + r'''
+            if first=$(module_dispatch xray upgrade 2>&1); then exit 41; fi
+            printf '%s\n' "$first"
+            case "$scenario" in
+                restore-binary) expected=new; [[ $first == *'恢复旧内核失败'* ]] ;;
+                *) expected=old; [[ $first == *'已恢复旧内核，但 Xray 服务未能恢复运行'* ]] ;;
+            esac
+            cmp "$XRAY_BIN" "$WORK_DIR/$expected"
+            : > "$events"
+            if second=$(module_dispatch xray upgrade 2>&1); then
+                printf 'SECOND_UPGRADE_FALSE_SUCCESS (%s):\n%s\n' "$scenario" "$second"
+                exit 42
+            fi
+            printf '%s\n' "$second"
+            [[ ! -s $events && $second == *"$scenario"* && $second == *"$record"* ]]
+            stage=$(jq -er .stage "$record")
+            [[ -d $WORK_DIR/$stage && $second == *"$WORK_DIR/$stage"* ]]
+            old_hash=$(sha256sum < "$WORK_DIR/old")
+            new_hash=$(sha256sum < "$WORK_DIR/new")
+            jq -e --arg old "$old" --arg new "$new" --arg old_hash "${old_hash%% *}" \
+                --arg new_hash "${new_hash%% *}" --arg phase "$scenario" '
+                .old.tag == $old and .new.tag == $new and .old.sha256 == $old_hash and
+                .new.sha256 == $new_hash and .phase == $phase
+            ' "$record" >/dev/null
+            if [[ $scenario == restore-binary ]]; then cmp "$WORK_DIR/$stage/previous" "$WORK_DIR/old"; fi
+            cmp "$XRAY_BIN" "$WORK_DIR/$expected"
+            flock -n "$_LOCK_FILE" true
+        ''')
+        assert result.returncode == 0, result.stdout
+
+
+def test_xray_core_upgrade_ignores_unmarked_stages_but_rejects_corrupt_record():
+    result = run_bash_result('scenario=unmarked\n' + _CORE_ROLLBACK_FIXTURE + r'''
+        mkdir "$WORK_DIR/.xray-upgrade.Abc123" "$WORK_DIR/.xray-upgrade.Xyz987"
+        cp -p "$WORK_DIR/old" "$WORK_DIR/.xray-upgrade.Abc123/previous"
+        cp -p "$WORK_DIR/new" "$WORK_DIR/.xray-upgrade.Xyz987/xray"
+        cp -p "$WORK_DIR/new" "$XRAY_BIN"
+        output=$(module_dispatch xray upgrade)
+        [[ $output == *'无需升级'* && $(<"$events") == latest ]]
+        for kind in empty malformed invalid-json-shape invalid-path directory symlink; do
+            : > "$events"
+            case "$kind" in
+                empty) : > "$record" ;;
+                malformed) printf '{' > "$record" ;;
+                invalid-json-shape) printf '[]\n' > "$record" ;;
+                invalid-path)
+                    jq -n --arg hash "$(printf '%064d' 0)" '
+                        {format: 1, stage: "../untrusted", phase: "restore-binary",
+                         old: {tag: "v1.1.1", sha256: $hash}, new: {tag: "v1.1.2", sha256: $hash}}
+                    ' > "$record" ;;
+                directory) mkdir "$record" ;;
+                symlink) ln -s "$WORK_DIR/not-there" "$record" ;;
+            esac
+            if output=$(module_dispatch xray upgrade 2>&1); then exit 51; fi
+            [[ ! -s $events && $output == *'损坏或不可读'* && $output == *"$record"* ]]
+            [[ -e $record || -L $record ]]
+            command rm -rf -- "$record"
+        done
+        cmp "$WORK_DIR/.xray-upgrade.Abc123/previous" "$WORK_DIR/old"
+        cmp "$WORK_DIR/.xray-upgrade.Xyz987/xray" "$WORK_DIR/new"
+        cmp "$XRAY_BIN" "$WORK_DIR/new"
+    ''')
+    assert result.returncode == 0, result.stdout
+
+
+def test_xray_core_upgrade_rechecks_pending_record_and_identity_under_lock():
+    for boundary in ('latest', 'worker'):
+        for change in ('pending-record', 'same-version-binary'):
+            result = run_bash_result(f'scenario=race\nboundary={boundary}\nchange={change}\n' + _CORE_ROLLBACK_FIXTURE + r'''
+                tag=$old
+                if [[ $boundary == latest ]]; then
+                    cp -p "$WORK_DIR/new" "$XRAY_BIN"
+                    tag=$new
+                fi
+                make_core "$WORK_DIR/peer" "$tag" 'different bytes, same version'
+                await_peer() {
+                    local tick
+                    for ((tick=0; tick<250; tick++)); do
+                        [[ ! -e $WORK_DIR/$1 ]] || return 0
+                        sleep .02
+                    done
+                    return 125
+                }
+                _xray_latest_tag() {
+                    printf 'latest\n' >> "$events"
+                    (
+                        command flock -x -w 5 8 || exit 125
+                        : > "$WORK_DIR/peer-locked"
+                        await_peer lock-request || exit 125
+                        if [[ $change == pending-record ]]; then
+                            stage=.xray-upgrade.Zz7890
+                            mkdir "$WORK_DIR/$stage"
+                            cp -p "$WORK_DIR/old" "$WORK_DIR/$stage/previous"
+                            old_hash=$(sha256sum < "$WORK_DIR/old")
+                            new_hash=$(sha256sum < "$WORK_DIR/new")
+                            jq -n --arg stage "$stage" --arg old "$old" --arg new "$new" \
+                                --arg old_hash "${old_hash%% *}" --arg new_hash "${new_hash%% *}" '
+                                {format: 1, stage: $stage, phase: "restore-binary",
+                                 old: {tag: $old, sha256: $old_hash}, new: {tag: $new, sha256: $new_hash}}
+                            ' > "$WORK_DIR/$stage/.record"
+                            command mv -fT -- "$WORK_DIR/$stage/.record" "$record"
+                        else
+                            command mv -fT -- "$WORK_DIR/peer" "$XRAY_BIN"
+                        fi
+                    ) 8>"$_LOCK_FILE" >/dev/null 2>&1 &
+                    await_peer peer-locked || return 125
+                    printf '%s' "$new"
+                }
+                flock() {
+                    if [[ $* == '-x 9' ]]; then
+                        printf 'wait\n' >> "$events"
+                        : > "$WORK_DIR/lock-request"
+                    fi
+                    command flock "$@"
+                }
+                if output=$(module_dispatch xray upgrade 2>&1); then printf '%s\n' "$output"; exit 61; fi
+                printf '%s\n' "$output"
+                if [[ $boundary == latest ]]; then
+                    [[ $(<"$events") == $'latest\nwait' ]]
+                else
+                    [[ $(<"$events") == $'latest\nprompt\nwait' ]]
+                fi
+                if [[ $change == pending-record ]]; then
+                    [[ $output == *'restore-binary'* && -f $record ]]
+                    cmp "$WORK_DIR/.xray-upgrade.Zz7890/previous" "$WORK_DIR/old"
+                else
+                    [[ $output == *'Xray 内核已变化'* && ! -e $record ]]
+                    [[ $("$XRAY_BIN" version) == "Xray ${tag#v}" ]]
+                    grep -qF 'different bytes, same version' "$XRAY_BIN"
+                fi
+                command flock -n "$_LOCK_FILE" true
+            ''')
+            assert result.returncode == 0, (boundary, change, result.stdout)
+
+
+def test_xray_core_upgrade_record_failures_preserve_rollback_and_block_success():
+    for scenario in ('initial-record', 'replace-mv', 'update-record', 'update-and-restore', 'clear-record'):
+        result = run_bash_result(f'scenario={scenario}\n' + _CORE_ROLLBACK_FIXTURE + r'''
+            if [[ $scenario == clear-record ]]; then
+                # Health of the new core succeeds; only record removal fails.
+                svc_verify_health() { return 0; }
+            fi
+            if output=$(module_dispatch xray upgrade 2>&1); then printf '%s\n' "$output"; exit 71; fi
+            printf '%s\n' "$output"
+            [[ $output != *'内核已升级'* ]]
+            case "$scenario" in
+                initial-record|replace-mv)
+                    ! grep -qF 'restart xray2go' "$events" || exit 72
+                    cmp "$XRAY_BIN" "$WORK_DIR/old"
+                    [[ ! -e $record && -z $(find "$WORK_DIR" -maxdepth 1 -name '.xray-upgrade.*' -print) ]]
+                    ;;
+                update-record)
+                    [[ $output == *'无法更新 Xray 回滚阶段'* && $output == *'已恢复升级前的 Xray 内核'* ]]
+                    cmp "$XRAY_BIN" "$WORK_DIR/old"
+                    [[ -f $WORK_DIR/running && ! -e $record ]]
+                    [[ $(grep -c 'restart xray2go' "$events") == 2 && $(grep -cx observe "$events") == 2 ]]
+                    ;;
+                update-and-restore|clear-record)
+                    if [[ $scenario == update-and-restore ]]; then
+                        [[ $output == *'无法更新 Xray 回滚阶段'* && $output == *'恢复旧内核失败'* ]]
+                        cmp "$WORK_DIR/$(jq -er .stage "$record")/previous" "$WORK_DIR/old"
+                    else
+                        [[ $output == *'无法清除 Xray 回滚记录'* ]]
+                    fi
+                    cmp "$XRAY_BIN" "$WORK_DIR/new"
+                    : > "$events"
+                    if output=$(module_dispatch xray upgrade 2>&1); then exit 73; fi
+                    [[ $output == *'replace-pending'* && ! -s $events ]]
+                    ;;
+            esac
+            ! grep -qF 'mutation without lock' "$events" || exit 74
+            command flock -n "$_LOCK_FILE" true
+        ''')
+        assert result.returncode == 0, (scenario, result.stdout)
+
+
+def test_xray_core_upgrade_parent_sigterm_waits_for_rollback():
+    script = r'''
+        source ./xray_2go.sh
+        _G_INIT_SYS=systemd
+        mkdir -p "$WORK_DIR"
+        make_core() {
+            printf '#!/bin/bash\ncase "$1" in version) echo "Xray %s" ;; -test) exit 0 ;; *) exit 1 ;; esac\n' "$2" > "$1"
+            chmod 755 "$1"
+        }
+        make_core "$XRAY_BIN" 26.3.27
+        printf '26.3.27\n' > "$WORK_DIR/running-version"
+        printf 'existing config\n' > "$CONFIG_FILE"
+        _xray_latest_tag() { printf 'v26.11.9'; }
+        _xray_stage_release() { make_core "$2/xray" 26.11.9; }
+        prompt() { printf -v "$2" y; }
+        systemctl() {
+            case "$*" in
+                'is-active --quiet xray2go') [ -s "$WORK_DIR/running-version" ] ;;
+                'restart xray2go') "$XRAY_BIN" version | awk '{print $2}' > "$WORK_DIR/running-version" ;;
+                *) return 125 ;;
+            esac
+        }
+        svc_verify_health() {
+            if [ "$(<"$WORK_DIR/running-version")" = 26.11.9 ]; then
+                : > "$WORK_DIR/new-running"
+                sleep 2
+            else
+                # Make early parent exit observable without waiting on inherited stdout.
+                sleep .2
+                : > "$WORK_DIR/old-healthy"
+            fi
+        }
+        flock() {
+            if [ "$*" = '-x 9' ] && [ "${WAIT_FOR_DEPLOYMENT_LOCK:-}" = 1 ]; then
+                : > "$WORK_DIR/waiting-for-lock"
+                exec flock "$@"
+            fi
+            command flock "$@"
+        }
+        module_dispatch xray upgrade
+    '''
+    for lock_contended in (False, True):
+        with XraySandbox() as sandbox:
+            env = sandbox.environment()
+            env.pop('BASH_ENV', None)
+            env['WAIT_FOR_DEPLOYMENT_LOCK'] = str(int(lock_contended))
+            work = sandbox.root / 'etc/xray2go'
+            work.mkdir(parents=True)
+            with work.with_suffix('.lock').open('w') as lock, (sandbox.root / 'output').open('w+') as output:
+                if lock_contended:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                proc = subprocess.Popen(
+                    ['bash', '--noprofile', '--norc', '-c', script],
+                    cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                completed = False
+                try:
+                    marker = work / ('waiting-for-lock' if lock_contended else 'new-running')
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    output.seek(0)
+                    assert marker.exists(), output.read()
+                    assert (work / 'running-version').read_text() == ('26.3.27\n' if lock_contended else '26.11.9\n')
+                    proc.send_signal(signal.SIGTERM)  # Only the parent, not the worker or process group.
+                    assert proc.wait(timeout=5) == 130
+                    output.seek(0)
+                    logs = output.read()
+                    assert b'Xray 26.3.27' in (work / 'xray').read_bytes(), logs
+                    assert (work / 'running-version').read_text() == '26.3.27\n', logs
+                    assert (work / 'old-healthy').exists() == (not lock_contended), logs
+                    assert (work / 'config.json').read_text() == 'existing config\n', logs
+                    assert not (work / '.xray-core-rollback').exists(), logs
+                    assert not list(work.glob('.xray-upgrade.*')), logs
+                    if lock_contended:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                    # No orphan queued on the lock after exit; the deployment lock is reusable.
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    completed = True
+                finally:
+                    if not completed:
+                        # Failure cleanup only; do not let a buggy orphan outlive its sandbox.
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+
+
+_CORE_CANCEL_FIXTURE = r'''
+    source ./xray_2go.sh
+    _G_INIT_SYS="$TEST_INIT"
+    mkdir -p "$WORK_DIR" "$_SVC_OPENRC_DIR"
+    make_core() {
+        printf '#!/bin/bash\ncase "$1" in version) echo "Xray %s" ;; -test) exit 0 ;; *) exit 1 ;; esac\n' "$2" > "$1"
+        chmod 755 "$1"
+    }
+    make_core "$XRAY_BIN" 26.3.27
+    printf '26.3.27\n' > "$WORK_DIR/running-version"
+    printf 'existing config\n' > "$CONFIG_FILE"
+    _xray_latest_tag() { printf 'v26.11.9'; }
+    prompt() { printf -v "$2" y; }
+    block_command() {
+        # A real external command plus a TERM-ignoring child, confined to this sandbox.
+        printf '%s\n' "$BASHPID" > "$WORK_DIR/task-shell"
+        python3 - "$WORK_DIR" <<'BLOCK'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+work = Path(sys.argv[1])
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen(['sleep', '60'])
+(work / 'blocked-pids').write_text(f'{os.getpid()} {child.pid}')
+while True:
+    signal.pause()
+BLOCK
+    }
+    _xray_stage_release() {
+        : > "$WORK_DIR/staging-entered"
+        if [ "$TEST_PHASE" = download ]; then block_command; fi
+        make_core "$2/xray" 26.11.9
+    }
+    service_stub() {
+        case "$1" in
+            status) [ -s "$WORK_DIR/running-version" ] ;;
+            restart)
+                "$XRAY_BIN" version | awk '{print $2}' > "$WORK_DIR/running-version"
+                printf '%s\n' "$(<"$WORK_DIR/running-version")" >> "$WORK_DIR/restarts" ;;
+            *) return 125 ;;
+        esac
+    }
+    systemctl() {
+        case "$*" in
+            'is-active --quiet xray2go') service_stub status ;;
+            'restart xray2go') service_stub restart ;;
+            *) return 125 ;;
+        esac
+    }
+    rc-service() { service_stub "$2"; }
+    svc_verify_health() {
+        if [ "$(<"$WORK_DIR/running-version")" = 26.11.9 ]; then
+            [ "$TEST_PHASE" != health ] || block_command
+        else
+            : > "$WORK_DIR/old-healthy"
+        fi
+    }
+    flock() {
+        [ "$*" != '-x 9' ] || : > "$WORK_DIR/lock-entered"
+        command flock "$@"
+    }
+'''
+
+
+def test_xray_core_upgrade_launch_handshake_prevents_unregistered_commit():
+    # DEBUG fires before assignment: pause exactly after '&', before PID registration.
+    script = _CORE_CANCEL_FIXTURE + r'''
+        supervisor=$BASHPID
+        pause_before_registration() {
+            if [[ $BASHPID == "$supervisor" && $BASH_COMMAND == '_UPDATE_PID=$!' ||
+                  $BASHPID == "$supervisor" && $BASH_COMMAND == '_XRAY_UPGRADE_PID=$!' ]]; then
+                : > "$WORK_DIR/parent-paused"
+                kill -STOP "$BASHPID"
+                trap - DEBUG
+            fi
+        }
+        set -T
+        trap pause_before_registration DEBUG
+        module_dispatch xray upgrade
+    '''
+    with XraySandbox() as sandbox:
+        env = sandbox.environment()
+        env.pop('BASH_ENV', None)
+        env.update(TEST_INIT='systemd', TEST_PHASE='launch')
+        work = sandbox.root / 'etc/xray2go'
+        with (sandbox.root / 'output').open('w+') as output:
+            proc = subprocess.Popen(
+                ['bash', '--noprofile', '--norc', '-c', script], cwd=ROOT, env=env,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not (work / 'parent-paused').exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                assert (work / 'parent-paused').exists()
+                proc.send_signal(signal.SIGTERM)
+                time.sleep(.25)  # Parent remains stopped; worker must still await permission.
+                assert not (work / 'lock-entered').exists(), 'unregistered worker took deployment lock'
+                assert not (work / 'staging-entered').exists(), 'unregistered worker downloaded/staged'
+                assert b'Xray 26.3.27' in (work / 'xray').read_bytes()
+                proc.send_signal(signal.SIGCONT)
+                assert proc.wait(timeout=3) == 130
+                assert not (work / 'restarts').exists()
+                with work.with_suffix('.lock').open('w') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+
+
+@contextmanager
+def _core_cancel_subreaper():
+    # Test-local reaping models init(1); minimal containers may not reap orphans.
+    # Reap only recorded sandbox children, never an unrelated subprocess.
+    libc = ctypes.CDLL(None, use_errno=True)
+    previous = ctypes.c_int()
+    assert libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0
+    assert libc.prctl(36, 1, 0, 0, 0) == 0
+    try:
+        yield
+    finally:
+        assert libc.prctl(36, previous.value, 0, 0, 0) == 0
+
+
+def _parent_hup_session_pids(session):
+    pids = []
+    for stat in Path('/proc').glob('[0-9]*/stat'):
+        with suppress(FileNotFoundError, ProcessLookupError):
+            fields = stat.read_text(errors='replace').rsplit(') ', 1)[1].split()
+            if int(fields[3]) == session and int(stat.parent.name) != session:
+                pids.append(int(stat.parent.name))
+    return pids
+
+
+@contextmanager
+def _parent_hup_probe(sandbox, script, marker, **variables):
+    env = sandbox.environment()
+    env.pop('BASH_ENV', None)
+    env.update(variables)
+    work = sandbox.root / 'etc/xray2go'
+    with _core_cancel_subreaper(), (sandbox.root / 'output').open('w+') as output:
+        proc = subprocess.Popen(
+            ['bash', '--noprofile', '--norc', '-c', script], cwd=ROOT, env=env,
+            stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while proc.poll() is None and time.monotonic() < deadline:
+                if (work / marker).exists() and (marker != 'parent-paused' or
+                        Path(f'/proc/{proc.pid}/stat').read_text().rsplit(') ', 1)[1].startswith('T ')):
+                    break
+                time.sleep(.01)
+            else:
+                output.seek(0)
+                raise AssertionError(f'no {marker} checkpoint: {output.read()}')
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            # Failure cleanup includes job-controlled task groups in this test's session only.
+            for pid in _parent_hup_session_pids(proc.pid):
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            _parent_hup_reap(proc.pid)
+
+
+def _parent_hup_reap(session):
+    deadline = time.monotonic() + 1
+    while (pids := _parent_hup_session_pids(session)) and time.monotonic() < deadline:
+        for pid in pids:
+            with suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        time.sleep(.01)
+    return _parent_hup_session_pids(session)
+
+
+_PARENT_HUP_LAUNCH_PAUSE = r'''
+    supervisor=$BASHPID
+    pause_before_registration() {
+        if [[ $BASHPID == "$supervisor" && $BASH_COMMAND == "$register_pid" ]]; then
+            trap - DEBUG
+            printf '%s\n' "$!" > "$WORK_DIR/parent-paused"
+            kill -STOP "$BASHPID"
+        fi
+    }
+    set -T
+    trap pause_before_registration DEBUG
+'''
+
+
+def test_xray_core_upgrade_parent_hup_launch_and_after_go(phases=('launch', 'health')):
+    for phase in phases:
+        script = _CORE_CANCEL_FIXTURE
+        if phase == 'launch':
+            script += "\nregister_pid='_XRAY_UPGRADE_PID=$!'\n" + _PARENT_HUP_LAUNCH_PAUSE
+        script += '\nmodule_dispatch xray upgrade\necho old-menu-resumed\n'
+        marker = 'parent-paused' if phase == 'launch' else 'blocked-pids'
+        with XraySandbox() as sandbox, _parent_hup_probe(
+            sandbox, script, marker, TEST_INIT='systemd', TEST_PHASE=phase,
+        ) as proc:
+            work = sandbox.root / 'etc/xray2go'
+            if phase == 'health':
+                assert (work / 'running-version').read_text() == '26.11.9\n'
+                assert (work / '.xray-core-rollback').is_file()
+            proc.send_signal(signal.SIGHUP)
+            if phase == 'launch':
+                time.sleep(.2)
+                assert not (work / 'lock-entered').exists()
+                assert not (work / 'staging-entered').exists()
+                proc.send_signal(signal.SIGCONT)
+            rc = proc.wait(timeout=5)
+            logs = (sandbox.root / 'output').read_text()
+            assert rc == 129, (phase, rc, logs)
+            assert 'old-menu-resumed' not in logs, logs
+            assert b'Xray 26.3.27' in (work / 'xray').read_bytes(), logs
+            assert (work / 'running-version').read_text() == '26.3.27\n', logs
+            assert (work / 'config.json').read_text() == 'existing config\n', logs
+            if phase == 'health':
+                assert (work / 'restarts').read_text() == '26.11.9\n26.3.27\n', logs
+                assert (work / 'old-healthy').exists(), logs
+            else:
+                assert not (work / 'lock-entered').exists(), logs
+                assert not (work / 'restarts').exists(), logs
+            assert not (work / '.xray-core-rollback').exists(), logs
+            assert not list(work.glob('.xray-upgrade.*')) and not list(work.glob('.tmp_*')), logs
+            assert not _parent_hup_reap(proc.pid), logs
+            with work.with_suffix('.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_runtime_script_update_parent_hup_launch_and_release_boundary(phases=('launch', 'held', 'released')):
+    fixture = _SCRIPT_UPDATE_FIXTURE + r'''
+        cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() { :; }
+st_init() { :; }
+plugin_refresh_runtime() {
+    printf '%s\n' "$BASHPID" > "$WORK_DIR/candidate-pid"
+    trap ': > "$WORK_DIR/candidate-stopped"; _trap_exit' EXIT
+}
+flock() {
+    [[ $1 == -x && ! -e /proc/$BASHPID/fd/9 ]] || return 91
+    while :; do sleep .02; done # Keep the candidate out of the menu until cancelled.
+}
+cli_dispatch() { echo unexpected-new-menu; }
+HOOKS
+        flock() {
+            if [[ $* == '-x 9' ]]; then
+                : > "$WORK_DIR/lock-entered"
+            elif [[ $* == '-u 9' && ! -e $WORK_DIR/ready-at-unlock ]]; then
+                [[ -e $_handoff/ready && -s $WORK_DIR/candidate-pid ]] || return 92
+                if [[ $TEST_PHASE == released ]]; then command flock "$@" || return; fi
+                : > "$WORK_DIR/ready-at-unlock"
+                # Wait in the deferred-cancellation section. EX_IOERR (74) confirms
+                # the original lock was not released; success is irreversible.
+                while [[ $_cancel_rc == 0 ]]; do sleep .02; done
+                [[ $TEST_PHASE == released ]] && return 0
+                return 74
+            fi
+            command flock "$@"
+        }
+        rm() {
+            if [[ ${@: -1} == "$SHORTCUT" ]]; then
+                [[ -e $WORK_DIR/candidate-stopped ]] || return 93
+                if command flock -n "$_LOCK_FILE" true; then return 94; fi
+                : > "$WORK_DIR/rollback-held-lock"
+            fi
+            command rm "$@"
+        }
+    '''
+    for phase in phases:
+        script = fixture
+        if phase == 'launch':
+            script += "\nregister_pid='_UPDATE_PID=$!'\n" + _PARENT_HUP_LAUNCH_PAUSE
+        script += '\nmodule_dispatch config update_shortcut\necho old-menu-resumed\n'
+        marker = 'parent-paused' if phase == 'launch' else 'ready-at-unlock'
+        with XraySandbox() as sandbox, _parent_hup_probe(sandbox, script, marker, TEST_PHASE=phase) as proc:
+            work = sandbox.root / 'etc/xray2go'
+            install = sandbox.root / 'usr/local/bin'
+            lock_path = work.with_suffix('.lock')
+            if phase == 'released':
+                # Independent open file description, not the update worker's fd 9.
+                with lock_path.open('a') as successor:
+                    fcntl.flock(successor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    (install / 'xray2go').write_text('successor script\n')
+                    (install / 'xray2go.bak').write_text('successor backup\n')
+                    (install / 's').unlink()
+                    (install / 's').symlink_to('successor shortcut')
+            elif phase == 'held':
+                assert (install / 's').is_symlink()
+                with lock_path.open('a') as competitor:
+                    try:
+                        fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError('worker released the original lock prematurely')
+            pre_registration_lock = False
+            proc.send_signal(signal.SIGHUP)
+            if phase == 'launch':
+                time.sleep(.2)
+                pre_registration_lock = (work / 'lock-entered').exists()
+                proc.send_signal(signal.SIGCONT)
+            rc = proc.wait(timeout=5)
+            logs = (sandbox.root / 'output').read_text()
+            assert rc == 129, (phase, rc, pre_registration_lock, logs)
+            assert 'old-menu-resumed' not in logs and 'unexpected-new-menu' not in logs, logs
+            if phase == 'released':
+                assert (install / 'xray2go').read_text() == 'successor script\n', logs
+                assert (install / 'xray2go.bak').read_text() == 'successor backup\n', logs
+                assert (install / 's').readlink() == Path('successor shortcut'), logs
+                assert not (work / 'rollback-held-lock').exists(), logs
+            else:
+                assert (install / 'xray2go').read_text() == 'current\n', logs
+                assert (install / 'xray2go.bak').read_text() == 'previous\n', logs
+                assert not (install / 's').is_symlink() and not (install / 's').exists(), logs
+                if phase == 'launch':
+                    assert not pre_registration_lock and not (work / 'lock-entered').exists(), logs
+                else:
+                    assert (work / 'rollback-held-lock').exists(), logs
+            assert (work / 'candidate-stopped').exists() == (phase != 'launch'), logs
+            assert not list(install.glob('.xray2go-update.*')) and not list(work.glob('.tmp_*')), logs
+            assert not _parent_hup_reap(proc.pid), logs
+            with lock_path.open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_update_parent_hup_handler_is_scoped_to_worker():
+    result = run_bash_result(_SCRIPT_UPDATE_FIXTURE + r'''
+        curl() { return 42; }
+        trap 'printf "original HUP handler\n"' HUP
+        module_dispatch config update_shortcut && exit 91
+        kill -HUP "$BASHPID"
+        trap - HUP
+        module_dispatch config update_shortcut && exit 92
+        kill -HUP "$BASHPID"
+        echo 'unexpected HUP survival'
+    ''')
+    assert result.returncode == -signal.SIGHUP, result.stdout
+    assert result.stdout.count('original HUP handler') == 1, result.stdout
+    assert 'unexpected HUP survival' not in result.stdout, result.stdout
+
+
+def test_xray_core_upgrade_cancels_blocked_task_group_without_touching_unrelated():
+    for init in ('systemd', 'openrc'):
+        for phase in ('download', 'health'):
+            with XraySandbox() as sandbox, _core_cancel_subreaper():
+                env = sandbox.environment()
+                env.pop('BASH_ENV', None)
+                env.update(TEST_INIT=init, TEST_PHASE=phase)
+                work = sandbox.root / 'etc/xray2go'
+                with (sandbox.root / 'output').open('w+') as output:
+                    proc = subprocess.Popen(
+                        ['bash', '--noprofile', '--norc', '-c', _CORE_CANCEL_FIXTURE + '\nmodule_dispatch xray upgrade\n'],
+                        cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                    )
+                    unrelated = subprocess.Popen(['sleep', '60'])
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not (work / 'blocked-pids').exists() and proc.poll() is None and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        output.seek(0)
+                        assert (work / 'blocked-pids').exists(), output.read()
+                        children = [int(pid) for pid in (work / 'blocked-pids').read_text().split()]
+                        children.append(int((work / 'task-shell').read_text()))
+                        for pid in children:
+                            state = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
+                            assert state[2] == str(children[-1]), 'task descendants escaped their group'
+                        started = time.monotonic()
+                        proc.send_signal(signal.SIGTERM)
+                        assert proc.wait(timeout=3) == 130
+                        assert time.monotonic() - started < 3
+                        output.seek(0)
+                        logs = output.read()
+                        assert b'Xray 26.3.27' in (work / 'xray').read_bytes(), logs
+                        assert (work / 'running-version').read_text() == '26.3.27\n', logs
+                        assert (work / 'old-healthy').exists() == (phase == 'health'), logs
+                        assert (work / 'config.json').read_text() == 'existing config\n', logs
+                        assert not list(work.glob('.xray-upgrade.*')), logs
+                        deadline = time.monotonic() + 1
+                        while time.monotonic() < deadline:
+                            for pid in children:
+                                with suppress(ChildProcessError):
+                                    os.waitpid(pid, os.WNOHANG)
+                            if all(not Path(f'/proc/{pid}').exists() for pid in children):
+                                break
+                            time.sleep(.01)
+                        assert all(not Path(f'/proc/{pid}').exists() for pid in children), (children, logs)
+                        assert unrelated.poll() is None, 'unrelated process was killed'
+                        with work.with_suffix('.lock').open('w') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        unrelated.terminate()
+                        unrelated.wait(timeout=5)
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+
+
 def test_runtime_script_update_leaves_existing_files_on_failure():
     out = run_bash(r'''
         source ./xray_2go.sh
@@ -440,7 +1863,7 @@ def test_runtime_script_update_leaves_existing_files_on_failure():
             case "$scenario" in
                 download) printf partial > "$2"; return 1 ;;
                 syntax) printf '%s\n' '#!/usr/bin/env bash' 'if' > "$2" ;;
-                *) printf '%s\n' '#!/usr/bin/env bash' 'exit 42' > "$2" ;;
+                *) printf '%s\n' '#!/usr/bin/env bash' '# XRAY2GO_UPDATE_HANDSHAKE=2' 'exit 42' > "$2" ;;
             esac
         }
         for scenario in download syntax; do
@@ -509,12 +1932,323 @@ def test_plugin_ports_and_links_preserve_module_boundaries():
     assert_true('plugin boundaries verified' in out, out)
 
 
+def test_uninstall_preserves_unowned_units_and_scripts_without_service_mutation():
+    for init in ('systemd', 'openrc'):
+        for kind in ('external', 'symlink', 'directory', 'partial_signature', 'absent'):
+            cp = run_bash_result(f'init={init}; kind={kind}\n' + r'''
+                source ./xray_2go.sh
+                set -e
+                _G_INIT_SYS=$init
+                mkdir -p "$WORK_DIR" "$(dirname "$SELF_DEST")" "$_SVC_SYSTEMD_DIR" "$_SVC_OPENRC_DIR"
+                rc-update() { printf 'unexpected rc-update: %s\n' "$*" >> "$WORK_DIR/service.calls"; return 99; }
+                svc_reload_daemon() { :; }
+                # Only read-only absence queries are allowed for a missing unit.
+                systemctl() {
+                    [[ $kind == absent && $1 == show ]] || { printf '%s\n' "$*" >> "$WORK_DIR/service.calls"; return 99; }
+                    case $2 in --property=LoadState) printf 'not-found\n' ;; --property=ActiveState) printf 'inactive\n' ;; *) return 99 ;; esac
+                }
+                rc-service() { [[ $kind == absent && $2 == status ]] && return 1; printf '%s\n' "$*" >> "$WORK_DIR/service.calls"; return 99; }
+                fw_force_cleanup() { touch "$WORK_DIR/cleanup.called"; }
+                lifecycle_rollback_sysctl() { :; }
+                lifecycle_rollback_hosts() { :; }
+                prompt() { printf -v "$2" y; }
+                if [[ $init == systemd ]]; then
+                    unit_dir=$_SVC_SYSTEMD_DIR; suffix=.service
+                else
+                    unit_dir=$_SVC_OPENRC_DIR; suffix=
+                fi
+                paths=("$unit_dir/$_SVC_XRAY$suffix" "$unit_dir/$_SVC_TUNNEL$suffix" "$SELF_DEST" "$SELF_DEST.bak")
+                for path in "${paths[@]}"; do
+                    case $kind in
+                        external) printf 'independent application\n' > "$path" ;;
+                        symlink) cp ./xray_2go.sh "$WORK_DIR/independent"; ln -s "$WORK_DIR/independent" "$path" ;;
+                        directory) mkdir "$path"; printf independent > "$path/keep" ;;
+                        partial_signature) printf '#!/usr/bin/env bash\n# xray-2go — 插件化代理管理脚本\nDescription=Xray2go Service\n' > "$path" ;;
+                        absent) : ;;
+                    esac
+                done
+                printf 'keep config' > "$CONFIG_FILE"
+                printf 'keep core' > "$XRAY_BIN"
+                if [[ $kind == absent ]]; then
+                    module_xray_uninstall
+                    [[ ! -e $_UNINSTALL_PENDING && ! -e $CONFIG_FILE && ! -e $XRAY_BIN ]]
+                else
+                    if module_xray_uninstall; then exit 41; fi
+                    [[ -e $_UNINSTALL_PENDING && ! -e $WORK_DIR/cleanup.called ]]
+                    grep -qx 'keep config' "$CONFIG_FILE"
+                    grep -qx 'keep core' "$XRAY_BIN"
+                fi
+                [[ ! -e $WORK_DIR/service.calls ]]
+                for path in "${paths[@]}"; do
+                    case $kind in
+                        external) grep -qx 'independent application' "$path" ;;
+                        symlink) [[ -L $path && -f $WORK_DIR/independent ]] ;;
+                        directory) [[ -f $path/keep ]] ;;
+                        partial_signature) grep -qx 'Description=Xray2go Service' "$path" ;;
+                        absent) [[ ! -e $path && ! -L $path ]] ;;
+                    esac
+                done
+            ''')
+            assert cp.returncode == 0, (init, kind, cp.stdout)
+            if kind != 'absent':
+                assert '归属' in cp.stdout and '保留' in cp.stdout, cp.stdout
+
+
+def test_uninstall_recognizes_historical_templates_without_state_and_retries():
+    for init in ('systemd', 'openrc'):
+        for auth in ('token', 'credentials'):
+            cp = run_bash_result(f'init={init}; auth={auth}\n' + r'''
+                source ./xray_2go.sh
+                set -e
+                _G_INIT_SYS=$init
+                mkdir -p "$WORK_DIR" "$(dirname "$SELF_DEST")" "$_SVC_SYSTEMD_DIR" "$_SVC_OPENRC_DIR"
+                cp ./xray_2go.sh "$SELF_DEST"
+                # The imported historical script predates the test-root constants.
+                git show 306bef4:xray_2go.sh > "$SELF_DEST.bak"
+                _G_STATE='{"argo":{"token":"fixture-token"}}'
+                [[ $auth == token ]] || touch "$WORK_DIR/tunnel.json"
+                if [[ $init == systemd ]]; then
+                    xunit="$_SVC_SYSTEMD_DIR/$_SVC_XRAY.service"
+                    tunit="$_SVC_SYSTEMD_DIR/$_SVC_TUNNEL.service"
+                    _svc_tpl_xray_systemd > "$xunit"
+                    _svc_tpl_tunnel_systemd > "$tunit"
+                else
+                    xunit="$_SVC_OPENRC_DIR/$_SVC_XRAY"
+                    tunit="$_SVC_OPENRC_DIR/$_SVC_TUNNEL"
+                    _svc_tpl_xray_openrc > "$xunit"
+                    _svc_tpl_tunnel_openrc > "$tunit"
+                fi
+                # atomic_write stores templates without a final newline.
+                printf '%s' "$(<"$xunit")" > "$xunit"
+                _G_STATE='{}'
+                command rm -f "$WORK_DIR/tunnel.json"
+                systemctl() {
+                    local argv
+                    case $1 in
+                        show)
+                            case $2 in
+                                --property=FragmentPath) printf '%s/%s\n' "$_SVC_SYSTEMD_DIR" "$4" ;;
+                                --property=DropInPaths) : ;;
+                                --property=NeedDaemonReload) echo no ;;
+                                --property=ExecStart)
+                                    if [[ $4 == "$_SVC_XRAY.service" ]]; then
+                                        argv="$XRAY_BIN run -c $CONFIG_FILE"
+                                    elif [[ $auth == token ]]; then
+                                        argv="$ARGO_BIN tunnel --no-autoupdate run --token "'${TUNNEL_TOKEN}'
+                                    else
+                                        argv="$ARGO_BIN tunnel --no-autoupdate --config $WORK_DIR/tunnel.yml run"
+                                    fi
+                                    printf '{ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "${argv%% *}" "$argv" ;;
+                                *) return 99 ;;
+                            esac ;;
+                        *) return 99 ;;
+                    esac
+                }
+                svc_reload_daemon() { :; }
+                _svc_stop_and_disable() { printf '%s\n' "$1" >> "$WORK_DIR/stopped"; [[ ${retry:-0} == 1 ]]; }
+                fw_force_cleanup() { :; }
+                lifecycle_rollback_sysctl() { :; }
+                lifecycle_rollback_hosts() { :; }
+                prompt() { printf -v "$2" y; }
+                if module_xray_uninstall; then exit 41; fi
+                [[ -f $_UNINSTALL_PENDING && -f $xunit && -f $tunit && -f $SELF_DEST && -f $SELF_DEST.bak ]]
+                [[ $(wc -l < "$WORK_DIR/stopped") == 2 ]]
+                retry=1
+                module_xray_uninstall
+                [[ $(wc -l < "$WORK_DIR/stopped") == 4 ]]
+                [[ ! -e $_UNINSTALL_PENDING && ! -e $xunit && ! -e $tunit && ! -e $SELF_DEST && ! -e $SELF_DEST.bak ]]
+            ''')
+            assert cp.returncode == 0, (init, auth, cp.stdout)
+
+
+def test_uninstall_preserves_systemd_units_with_unconfirmed_effective_definition():
+    for definition in (
+        'other_fragment', 'dropin', 'query_failure', 'missing_active', 'missing_inactive',
+        'reload_required', 'reload_unknown', 'other_executable', 'other_arguments', 'multiple_commands', 'delimiter_in_argument',
+    ):
+        cp = run_bash_result(f'definition={definition}\n' + r'''
+            source ./xray_2go.sh
+            set -e
+            _G_INIT_SYS=systemd
+            mkdir -p "$WORK_DIR" "$_SVC_SYSTEMD_DIR" "$(dirname "$SELF_DEST")"
+            cp ./xray_2go.sh "$SELF_DEST"
+            unit="$_SVC_SYSTEMD_DIR/$_SVC_XRAY.service"
+            if [[ $definition != missing_* ]]; then _svc_tpl_xray_systemd > "$unit"; fi
+            exec_record() {
+                printf '{ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$1" "$2"
+            }
+            systemctl() {
+                [[ $1 == show && $definition != query_failure ]] || return 99
+                if [[ $4 == "$_SVC_TUNNEL.service" ]]; then
+                    case $2 in --property=LoadState) printf 'not-found\n' ;; --property=ActiveState) printf 'inactive\n' ;; *) return 99 ;; esac
+                    return 0
+                fi
+                case $2 in
+                    --property=FragmentPath)
+                        if [[ $definition == other_fragment ]]; then printf '/external/xray2go.service\n'; else printf '%s\n' "$unit"; fi ;;
+                    --property=DropInPaths) [[ $definition != dropin ]] || printf '/external/override.conf\n' ;;
+                    --property=NeedDaemonReload)
+                        case $definition in reload_required) echo yes ;; reload_unknown) echo unknown ;; *) echo no ;; esac ;;
+                    --property=ExecStart)
+                        case $definition in
+                            other_executable) exec_record /external/app '/external/app run' ;;
+                            other_arguments) exec_record "$XRAY_BIN" "$XRAY_BIN run -c /external/config.json" ;;
+                            delimiter_in_argument) exec_record "$XRAY_BIN" "$XRAY_BIN run -c $CONFIG_FILE ; ignore_errors=no ; start_time=[x]" ;;
+                            *) exec_record "$XRAY_BIN" "$XRAY_BIN run -c $CONFIG_FILE" ;;
+                        esac
+                        if [[ $definition == multiple_commands ]]; then exec_record /external/app /external/app; fi ;;
+                    --property=LoadState) printf 'loaded\n' ;;
+                    --property=ActiveState) if [[ $definition == missing_inactive ]]; then echo inactive; else echo active; fi ;;
+                    *) return 99 ;;
+                esac
+                return 0
+            }
+            _svc_stop_and_disable() { touch "$WORK_DIR/unexpected-stop"; }
+            svc_reload_daemon() { touch "$WORK_DIR/unexpected-reload"; }
+            fw_force_cleanup() { touch "$WORK_DIR/unexpected-cleanup"; }
+            lifecycle_rollback_sysctl() { :; }
+            lifecycle_rollback_hosts() { :; }
+            prompt() { printf -v "$2" y; }
+            printf 'keep config' > "$CONFIG_FILE"
+            printf 'keep core' > "$XRAY_BIN"
+            if module_xray_uninstall; then exit 41; fi
+            [[ ! -e $WORK_DIR/unexpected-stop && ! -e $WORK_DIR/unexpected-reload &&
+                ! -e $WORK_DIR/unexpected-cleanup && -e $_UNINSTALL_PENDING ]]
+            grep -qx 'keep config' "$CONFIG_FILE"
+            grep -qx 'keep core' "$XRAY_BIN"
+            [[ -f $SELF_DEST ]]
+            if [[ $definition == missing_* ]]; then [[ ! -e $unit ]]; else [[ -f $unit ]]; fi
+        ''')
+        assert cp.returncode == 0 and '保留' in cp.stdout, (definition, cp.stdout)
+
+
+def test_uninstall_retries_systemd_reload_after_unit_deletion():
+    for cached in ('removed', 'external', 'active', 'not_found_active'):
+        cp = run_bash_result(f'cached={cached}\n' + r'''
+            source ./xray_2go.sh
+            set -e
+            _G_INIT_SYS=systemd
+            mkdir -p "$WORK_DIR" "$_SVC_SYSTEMD_DIR" "$(dirname "$SELF_DEST")"
+            cp ./xray_2go.sh "$SELF_DEST"
+            unit="$_SVC_SYSTEMD_DIR/$_SVC_XRAY.service"
+            _svc_tpl_xray_systemd > "$unit"
+            printf config > "$CONFIG_FILE"
+            systemctl() {
+                if [[ $1 == daemon-reload ]]; then
+                    printf 'reload\n' >> "$WORK_DIR/reloads"
+                    [[ ${retry:-0} == 1 ]] || return 1
+                    touch "$WORK_DIR/refreshed"
+                    return 0
+                fi
+                [[ $1 == show && $3 == --value ]] || return 99
+                local load=not-found active=inactive
+                if [[ $4 == "$_SVC_XRAY.service" ]]; then
+                    if [[ -f $unit || ! -e $WORK_DIR/refreshed || $cached == external ]]; then load=loaded; fi
+                    if [[ ${retry:-0} == 1 && $cached == active ]]; then active=active; fi
+                    if [[ -e $WORK_DIR/refreshed && $cached == not_found_active ]]; then active=active; fi
+                fi
+                case $2 in
+                    --property=LoadState) printf '%s\n' "$load" ;;
+                    --property=ActiveState) printf '%s\n' "$active" ;;
+                    --property=FragmentPath) printf '%s\n' "$unit" ;;
+                    --property=DropInPaths) : ;;
+                    --property=NeedDaemonReload) echo no ;;
+                    --property=ExecStart)
+                        printf '{ path=%s ; argv[]=%s run -c %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$XRAY_BIN" "$XRAY_BIN" "$CONFIG_FILE" ;;
+                    *) return 99 ;;
+                esac
+            }
+            _svc_stop_and_disable() { printf '%s\n' "$1" >> "$WORK_DIR/stops"; }
+            fw_force_cleanup() { printf 'cleanup\n' >> "$WORK_DIR/cleanups"; }
+            lifecycle_rollback_sysctl() { :; }
+            lifecycle_rollback_hosts() { :; }
+            prompt() { printf -v "$2" y; }
+
+            if module_xray_uninstall; then exit 41; fi
+            [[ ! -e $unit && ! -e $CONFIG_FILE && -f $_UNINSTALL_PENDING && -f $SELF_DEST ]]
+            [[ $(<"$WORK_DIR/stops") == "$_SVC_XRAY" && $(<"$WORK_DIR/reloads") == reload ]]
+
+            retry=1
+            if [[ $cached == removed ]]; then
+                module_xray_uninstall
+                [[ ! -e $_UNINSTALL_PENDING && ! -e $SELF_DEST && ! -e $unit ]]
+                [[ $(wc -l < "$WORK_DIR/cleanups") == 2 ]]
+            else
+                printf 'keep config' > "$CONFIG_FILE"
+                if module_xray_uninstall; then exit 42; fi
+                [[ -f $_UNINSTALL_PENDING && -f $SELF_DEST && ! -e $unit ]]
+                grep -qx 'keep config' "$CONFIG_FILE"
+                [[ $(wc -l < "$WORK_DIR/cleanups") == 1 ]]
+                if [[ $cached == active ]]; then
+                    [[ $(wc -l < "$WORK_DIR/reloads") == 1 ]]
+                else
+                    [[ $(wc -l < "$WORK_DIR/reloads") == 2 ]]
+                fi
+            fi
+            [[ $(<"$WORK_DIR/stops") == "$_SVC_XRAY" ]]
+        ''')
+        assert cp.returncode == 0, (cached, cp.stdout)
+
+
+def test_uninstall_keeps_openrc_artifacts_when_unit_is_missing_or_overridden():
+    for evidence in ('pid', 'started', 'conf', 'changed_after_stop'):
+        cp = run_bash_result(f'evidence={evidence}\n' + r'''
+            source ./xray_2go.sh
+            set -e
+            _G_INIT_SYS=openrc
+            mkdir -p "$WORK_DIR" "$(dirname "$SELF_DEST")" "$_SVC_OPENRC_DIR" "$_X2G_ROOT/var/run" "$_X2G_ROOT/run/openrc/started" "$_X2G_ROOT/etc/conf.d"
+            cp ./xray_2go.sh "$SELF_DEST"
+            printf config > "$CONFIG_FILE"
+            printf core > "$XRAY_BIN"
+            case $evidence in
+                pid) touch "$_X2G_ROOT/var/run/xray2go.pid" ;;
+                started) touch "$_X2G_ROOT/run/openrc/started/xray2go" ;;
+                conf) _svc_tpl_xray_openrc > "$_SVC_OPENRC_DIR/xray2go"; printf 'command=/external/app\n' > "$_X2G_ROOT/etc/conf.d/xray2go" ;;
+                changed_after_stop) _svc_tpl_xray_openrc > "$_SVC_OPENRC_DIR/xray2go" ;;
+            esac
+            rc-service() { return 1; }
+            _svc_stop_and_disable() { [[ $evidence == changed_after_stop ]] || exit 42; printf independent > "$_SVC_OPENRC_DIR/xray2go"; }
+            fw_force_cleanup() { :; }
+            prompt() { printf -v "$2" y; }
+            if module_xray_uninstall; then exit 41; fi
+            [[ -e $_UNINSTALL_PENDING && -f $SELF_DEST ]]
+            grep -qx config "$CONFIG_FILE"
+            grep -qx core "$XRAY_BIN"
+        ''')
+        assert cp.returncode == 0 and '保留' in cp.stdout, (evidence, cp.stdout)
+
+
+def test_uninstall_checks_script_and_backup_ownership_independently():
+    for managed in ('script', 'backup'):
+        cp = run_bash_result(f'managed={managed}\n' + r'''
+            source ./xray_2go.sh
+            set -e
+            _G_INIT_SYS=openrc
+            rc-service() { return 1; }
+            mkdir -p "$(dirname "$SELF_DEST")"
+            if [[ $managed == script ]]; then owned=$SELF_DEST; external=$SELF_DEST.bak
+            else owned=$SELF_DEST.bak; external=$SELF_DEST; fi
+            cp ./xray_2go.sh "$owned"
+            printf independent > "$external"
+            fw_force_cleanup() { :; }
+            lifecycle_rollback_sysctl() { :; }
+            lifecycle_rollback_hosts() { :; }
+            prompt() { printf -v "$2" y; }
+            module_xray_uninstall
+            [[ ! -e $owned && ! -e $_UNINSTALL_PENDING ]]
+            grep -qx independent "$external"
+        ''')
+        assert cp.returncode == 0 and '保留' in cp.stdout, (managed, cp.stdout)
+
+
 def test_uninstall_only_removes_managed_shortcut():
     out = run_bash(r'''
         source ./xray_2go.sh
         set -e
         mkdir -p "$(dirname "${SHORTCUT}")"
         prompt() { printf -v "$2" 'y'; }
+        _G_INIT_SYS=openrc
+        rc-service() { return 1; }
         svc_exec_mut() { :; }
         svc_status() { return 1; }
         svc_enabled_status() { return 1; }
@@ -567,6 +2301,7 @@ def test_transaction_reloads_restored_config_after_persist_failure():
         _fw_restore_managed_snapshot() { :; }
         svc_exec() { [ "$1" = status ] && [ "$2" = "${_SVC_XRAY}" ]; }
         svc_is_enabled() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_apply_xray() { :; }
         svc_reload_daemon() { :; }
         svc_exec_mut() {
@@ -891,6 +2626,7 @@ def test_firewall_rollback_restores_live_rules_after_ledger_write_failure():
             mkdir -p "$WORK_DIR"
             svc_exec() { return 1; }
             svc_is_enabled() { return 1; }
+            svc_enabled_state() { printf disabled; }
             svc_reload_daemon() { return 0; }
             ufw() {
                 case "$1" in
@@ -971,10 +2707,14 @@ def test_firewall_partial_rollback_keeps_restored_rule_managed_for_uninstall():
         source ./xray_2go.sh
         set -e
         mkdir -p "$WORK_DIR" "$(dirname "$SELF_DEST")"
-        touch "$SELF_DEST" "$WORK_DIR/live-8080" "$WORK_DIR/live-19080"
+        cp ./xray_2go.sh "$SELF_DEST"
+        touch "$WORK_DIR/live-8080" "$WORK_DIR/live-19080"
+        _G_INIT_SYS=openrc
+        rc-service() { return 1; }
         printf 'ufw:8080/tcp\n' > "$_FW_RULES_FILE"
         svc_exec() { return 1; }
         svc_is_enabled() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_reload_daemon() { return 0; }
         _svc_stop_and_disable() { :; }
         _svc_remove_units() { :; }
@@ -1045,6 +2785,7 @@ def test_firewall_rollback_preserves_current_ownership_when_snapshot_evidence_is
             printf 'ufw:8080/tcp\n' > "$_FW_RULES_FILE"
             svc_exec() { return 1; }
             svc_is_enabled() { return 1; }
+            svc_enabled_state() { printf disabled; }
             svc_reload_daemon() { return 0; }
             ufw() {
                 local port
@@ -1104,6 +2845,7 @@ def test_firewall_rollback_preserves_unchanged_rules_if_absent_marker_was_swappe
         printf 'ufw:8080/tcp\n' > "$_FW_RULES_FILE"
         svc_status() { return 1; }
         svc_enabled_status() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_reload_daemon() { return 0; }
         config_change_and_fail() {
             local snapshot="$_TXN_DIR/firewall-ledgers/.fw_rules"
@@ -1118,6 +2860,75 @@ def test_firewall_rollback_preserves_unchanged_rules_if_absent_marker_was_swappe
         compgen -G "$WORK_DIR/.txn_*" >/dev/null
     ''')
     assert cp.returncode == 0 and '事务回滚未完全成功' in cp.stdout, cp.stdout
+
+
+def test_uninstall_keeps_corrupt_firewall_ledger_for_retry():
+    run_bash(r'''
+        source ./xray_2go.sh
+        mkdir -p "$WORK_DIR" || exit 1
+        _uninstall_service_is_managed() { return 2; }
+        _fw_close_port() { touch "$WORK_DIR/close-called"; }
+        lifecycle_rollback_sysctl() { :; }
+        lifecycle_rollback_hosts() { :; }
+        printf '8080/tcp\n' > "$_FW_PORTS_FILE"
+        for damaged in '' 'truncated' 'ufw:65536/tcp' 'unknown:80/tcp' 'ufw:443/tc\0p'; do
+            printf 'ufw:8080/tcp\n%b\n' "$damaged" > "$_FW_RULES_FILE"
+            cp "$_FW_RULES_FILE" "$WORK_DIR/expected"
+            if with_lock _module_xray_uninstall_locked; then exit 2; fi
+            cmp -s "$_FW_RULES_FILE" "$WORK_DIR/expected" || exit 3
+            [[ -e $_UNINSTALL_PENDING && -e $_FW_PORTS_FILE && ! -e $WORK_DIR/close-called ]] || exit 4
+        done
+    ''')
+
+
+def test_firewall_cleanup_does_not_lose_rules_on_sort_failure():
+    cp = run_bash_result(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        printf 'ufw:8080/tcp\nufw:8080/tcp\nnft:8081/udp' > "$_FW_RULES_FILE"
+        printf '8080\n8081\n' > "$_FW_PORTS_FILE"
+        sort() { touch "$WORK_DIR/sort-failed"; return 9; }
+        tr() { printf 'read\n' >> "$WORK_DIR/reads"; command tr "$@"; }
+        _fw_close_port() { printf '%s\n' "$*" >> "$WORK_DIR/closed"; }
+        fw_force_cleanup
+        if [[ -e $WORK_DIR/sort-failed && ! -e $WORK_DIR/closed &&
+              ! -e $_FW_RULES_FILE && ! -e $_FW_PORTS_FILE ]]; then
+            printf 'SORT_FAILURE_SILENTLY_ERASED_LEDGERS\n'
+            exit 21
+        fi
+        [[ ! -e $WORK_DIR/sort-failed && ! -e $_FW_RULES_FILE && ! -e $_FW_PORTS_FILE ]]
+        [[ $(<"$WORK_DIR/reads") == read && $(<"$WORK_DIR/closed") == $'8080 tcp ufw\n8081 udp nft' ]]
+    ''')
+    assert cp.returncode == 0, (cp.returncode, cp.stdout)
+
+
+def test_firewall_cleanup_preserves_ledgers_when_single_input_read_fails():
+    cp = run_bash_result(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        printf 'ufw:8080/tcp\nnft:8081/udp\n' > "$_FW_RULES_FILE"
+        printf '8080\n8081\n' > "$_FW_PORTS_FILE"
+        cp "$_FW_RULES_FILE" "$WORK_DIR/expected-rules"
+        cp "$_FW_PORTS_FILE" "$WORK_DIR/expected-ports"
+        exec 9> "$WORK_DIR/write-only"
+        tr() {
+            printf 'read\n' >> "$WORK_DIR/reads"
+            if [[ $partial == yes ]]; then printf 'ufw:8080/tcp\n'; fi
+            # The real reader must fail on the write-only descriptor (EBADF).
+            LC_ALL=C command tr "$@" <&9
+        }
+        _fw_close_port() { touch "$WORK_DIR/close-called"; }
+        for partial in no yes; do
+            : > "$WORK_DIR/reads"
+            if fw_force_cleanup; then exit 26; fi
+            [[ $(<"$WORK_DIR/reads") == read && ! -e $WORK_DIR/close-called ]]
+            cmp -s "$_FW_RULES_FILE" "$WORK_DIR/expected-rules"
+            cmp -s "$_FW_PORTS_FILE" "$WORK_DIR/expected-ports"
+        done
+    ''')
+    assert cp.returncode == 0 and cp.stdout.count('Bad file descriptor') == 2, (cp.returncode, cp.stdout)
 
 
 def test_firewall_standalone_cleanup_runs_without_snapshotting_legacy_ports():
@@ -1183,6 +2994,7 @@ def test_firewalld_rollback_restores_each_layer_after_second_command_failure():
             mkdir -p "$WORK_DIR"
             svc_exec() { return 1; }
             svc_is_enabled() { return 1; }
+            svc_enabled_state() { printf disabled; }
             svc_reload_daemon() { return 0; }
             firewall-cmd() {
                 local layer=runtime
@@ -1229,6 +3041,7 @@ def test_firewall_interrupt_compensates_before_ledger_write():
                     mkdir -p "$WORK_DIR"
                     svc_exec() { return 1; }
                     svc_is_enabled() { return 1; }
+                    svc_enabled_state() { printf disabled; }
                     svc_reload_daemon() { return 0; }
                     ufw() {
                         case "$*" in
@@ -1273,6 +3086,7 @@ def test_firewall_records_unconfirmed_step_and_failed_compensation():
             mkdir -p "$WORK_DIR"
             svc_exec() { return 1; }
             svc_is_enabled() { return 1; }
+            svc_enabled_state() { printf disabled; }
             svc_reload_daemon() { return 0; }
             ufw() {
                 case "$*" in
@@ -1545,6 +3359,7 @@ PLUGIN
         source "$PLUGIN_DIR/custom.sh"
         svc_exec() { return 1; }
         svc_is_enabled() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_reload_daemon() { return 0; }
         platform_get_realip() { printf '203.0.113.10'; }
         _fw_select_backend() { printf ufw; }
@@ -1693,6 +3508,7 @@ def test_commit_reuses_inbounds_and_ports_and_builds_links_on_demand():
         _plg_fixture_link() { printf 'link\n' >> "$WORK_DIR/calls"; printf 'test://fixture\n'; }
         svc_exec() { return 1; }
         svc_is_enabled() { return 1; }
+        svc_enabled_state() { printf disabled; }
         fw_reconcile() { fw_desired_rules > "$WORK_DIR/desired"; }
         apply_port() { st_set '.fixture.port = ($port | tonumber)' --arg port "$1" && _commit_inner; }
         for port in 28081 28082; do
@@ -1729,6 +3545,242 @@ def test_install_service_and_firewall_fail_closed_status():
     assert_true('log_warn "${_svc} 启动失败' in helper_body, "optional service start failure warning missing")
 
 
+def test_openrc_first_deploy_stops_services_before_removing_init_files():
+    for stop_fails in ('no', 'yes'):
+        cp = run_bash_result(f'stop_fails={stop_fails}\n' + r'''
+            source ./xray_2go.sh
+            _G_INIT_SYS=openrc
+            st_init || exit 2
+            st_set '.argo.enabled=false | .reality.enabled=false' || exit 3
+            clear() { :; }
+            sleep() { :; }
+            platform_preflight() { :; }
+            plugin_refresh_runtime() { :; }
+            install_plan_validate() { :; }
+            _install_detect_existing_xray() { return 1; }
+            _install_check_port_conflicts() { :; }
+            download_xray() { :; }
+            platform_fix_time_sync() { :; }
+            fw_reconcile() { :; }
+            config_apply() { printf 'config\n' > "$CONFIG_FILE"; }
+            rc-service() {
+                [ -f "$_SVC_OPENRC_DIR/$1" ] || return 1
+                case "$2" in
+                    status) [ -e "$WORK_DIR/$1.running" ] || return 3 ;;
+                    start) touch "$WORK_DIR/$1.running" ;;
+                    stop) [ "$stop_fails" = no ] && rm -f "$WORK_DIR/$1.running" ;;
+                    *) return 99 ;;
+                esac
+            }
+            rc-update() {
+                case "$*" in
+                    'add xray2go default') touch "$WORK_DIR/enabled.fixture" ;;
+                    'del xray2go default') rm -f "$WORK_DIR/enabled.fixture" ;;
+                    'show default') if [ -e "$WORK_DIR/enabled.fixture" ]; then printf 'xray2go | default\n'; fi ;;
+                    *) return 99 ;;
+                esac
+            }
+            st_persist() { printf 'PERSIST_FAILED\n'; return 1; }
+            if install_execute_current_plan; then exit 4; fi
+            if [ "$stop_fails" = no ]; then
+                [[ ! -e $WORK_DIR/xray2go.running && ! -e $CONFIG_FILE && ! -e $_SVC_OPENRC_DIR/xray2go ]] || exit 5
+            else
+                [[ -e $WORK_DIR/xray2go.running && -e $CONFIG_FILE && -e $_SVC_OPENRC_DIR/xray2go ]] || exit 6
+                compgen -G "$WORK_DIR/.txn_*" >/dev/null
+            fi
+        ''')
+        assert cp.returncode == 0 and 'PERSIST_FAILED' in cp.stdout, (stop_fails, cp.returncode, cp.stdout)
+
+
+def test_openrc_first_deploy_rollback_attempts_services_and_firewall_independently():
+    failures = []
+    for mode in ('disable-fails', 'stop-fails', 'missing-unstarted', 'missing-started'):
+        cp = run_bash_result(f'mode={mode}\n' + r'''
+            source ./xray_2go.sh
+            _G_INIT_SYS=openrc
+            st_init && st_set '.argo.enabled = true | .reality.enabled = false' || exit 2
+            events="$WORK_DIR/rollback.events"
+            tunnel_init="$_SVC_OPENRC_DIR/$_SVC_TUNNEL"
+            clear() { :; }
+            sleep() { :; }
+            platform_preflight() { :; }
+            plugin_refresh_runtime() { :; }
+            install_plan_validate() { :; }
+            _install_detect_existing_xray() { return 1; }
+            _install_check_port_conflicts() { :; }
+            download_xray() { :; }
+            download_cloudflared() { :; }
+            _argo_prepare_fixed_tunnel_from_state() { :; }
+            platform_fix_time_sync() { :; }
+            config_apply() { printf 'deployed-config\n' > "$CONFIG_FILE"; }
+            fw_reconcile() {
+                touch "$WORK_DIR/fw.active" || return 1
+                printf '12345/tcp\n' > "$_FW_PORTS_FILE" || return 1
+                _FW_SEQUENCE=1
+            }
+            _fw_undo_step() {
+                [[ $1 == "$_TXN_DIR/firewall.1" ]] || return 1
+                printf 'firewall\n' >> "$events"
+                rm "$WORK_DIR/fw.active"
+            }
+            rc-service() {
+                [[ -f $_SVC_OPENRC_DIR/$1 ]] || return 1
+                case "$2" in
+                    status) [[ -e $WORK_DIR/$1.running ]] || return 3 ;;
+                    start) touch "$WORK_DIR/$1.running" ;;
+                    stop)
+                        printf 'stop %s\n' "$1" >> "$events"
+                        [[ $mode != stop-fails || $1 != "$_SVC_TUNNEL" ]] || return 1
+                        rm -f "$WORK_DIR/$1.running" ;;
+                    *) return 99 ;;
+                esac
+            }
+            rc-update() {
+                case "$1" in
+                    add)
+                        touch "$WORK_DIR/$2.enabled" || return 1
+                        if [[ $mode == missing-unstarted && $2 == "$_SVC_TUNNEL" ]]; then
+                            rm "$tunnel_init"
+                            return 1
+                        fi ;;
+                    del)
+                        printf 'disable %s\n' "$2" >> "$events"
+                        [[ $mode != disable-fails || $2 != "$_SVC_TUNNEL" ]] || return 1
+                        rm "$WORK_DIR/$2.enabled" ;;
+                    show)
+                        local service
+                        for service in "$_SVC_XRAY" "$_SVC_TUNNEL"; do
+                            if [[ -e $WORK_DIR/$service.enabled ]]; then printf '%s | default\n' "$service"; fi
+                        done ;;
+                    *) return 99 ;;
+                esac
+            }
+            st_persist() {
+                printf 'persist\n' >> "$events"
+                if [[ $mode == missing-started ]]; then rm "$tunnel_init"; fi
+                return 1
+            }
+            if install_execute_current_plan; then exit 3; fi
+            if [[ -f $events ]]; then cat "$events"; fi
+            [[ ! -e $WORK_DIR/fw.active && ! -e $_FW_PORTS_FILE ]] || exit 4
+            [[ ! -e $WORK_DIR/$_SVC_XRAY.running && ! -e $WORK_DIR/$_SVC_XRAY.enabled ]] || exit 5
+            case "$mode" in
+                disable-fails)
+                    [[ -e $WORK_DIR/$_SVC_TUNNEL.enabled && ! -e $WORK_DIR/$_SVC_TUNNEL.running && -x $tunnel_init ]] || exit 6 ;;
+                stop-fails)
+                    [[ ! -e $WORK_DIR/$_SVC_TUNNEL.enabled && -e $WORK_DIR/$_SVC_TUNNEL.running && -x $tunnel_init ]] || exit 7 ;;
+                missing-started)
+                    [[ ! -e $WORK_DIR/$_SVC_TUNNEL.enabled && -e $WORK_DIR/$_SVC_TUNNEL.running && ! -e $tunnel_init ]] || exit 8 ;;
+                missing-unstarted)
+                    [[ ! -e $WORK_DIR/$_SVC_TUNNEL.enabled && ! -e $WORK_DIR/$_SVC_TUNNEL.running &&
+                       ! -e $CONFIG_FILE && ! -e $_SVC_OPENRC_DIR/$_SVC_XRAY && ! -e $tunnel_init ]] || exit 9
+                    if compgen -G "$WORK_DIR/.txn_*" >/dev/null; then exit 10; fi
+                    exit 0 ;;
+            esac
+            [[ -x $_SVC_OPENRC_DIR/$_SVC_XRAY && -s $CONFIG_FILE ]] || exit 11
+            compgen -G "$WORK_DIR/.txn_*/manifest" >/dev/null || exit 12
+        ''')
+        events = [line for line in cp.stdout.splitlines() if line.startswith(('persist', 'stop ', 'disable ', 'firewall'))]
+        expected = [] if mode == 'missing-unstarted' else ['persist']
+        if mode in ('disable-fails', 'stop-fails'):
+            expected.append('stop tunnel2go')
+        expected.extend(['disable tunnel2go', 'stop xray2go', 'disable xray2go', 'firewall'])
+        if cp.returncode != 0 or events != expected:
+            failures.append((mode, cp.returncode, events, cp.stdout))
+    assert not failures, failures
+
+
+def test_openrc_runtime_argo_stops_before_removing_new_init_script():
+    for mode in ('persist', 'stop-fails', 'still-running', 'signal', 'already-active', 'restart'):
+        with XraySandbox() as sandbox:
+            cp = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-c', r'''
+                    source ./xray_2go.sh
+                    _G_INIT_SYS=openrc
+                    st_init && st_set '.argo.enabled = false' && st_persist || exit 2
+                    mkdir -p "$_SVC_OPENRC_DIR" || exit 3
+                    printf '#!/bin/sh\n' > "$ARGO_BIN"
+                    chmod +x "$ARGO_BIN" || exit 4
+                    printf 'old-config' > "$CONFIG_FILE"
+                    init_script="$_SVC_OPENRC_DIR/$_SVC_TUNNEL"
+                    running="$WORK_DIR/tunnel.running"
+                    enabled="$WORK_DIR/tunnel.enabled"
+                    events="$WORK_DIR/events"
+                    if [[ $mode == already-active ]]; then
+                        printf 'old-init' > "$init_script"
+                        touch "$running" "$enabled"
+                    fi
+                    rc-service() {
+                        [[ -f $_SVC_OPENRC_DIR/$1 ]] || return 1
+                        [[ $1 == "$_SVC_TUNNEL" ]] || return 99
+                        case "$2" in
+                            status) [[ -e $running ]] || return 3 ;;
+                            start|restart)
+                                printf '%s\n' "$2" >> "$events"
+                                touch "$running"
+                                if [[ $mode == signal ]]; then kill -TERM "$$"; fi ;;
+                            stop)
+                                printf 'stop-with-init\n' >> "$events"
+                                case "$mode" in
+                                    stop-fails) return 1 ;;
+                                    still-running) return 0 ;;
+                                    *) rm "$running" ;;
+                                esac ;;
+                            *) return 99 ;;
+                        esac
+                    }
+                    rc-update() {
+                        case "$*" in
+                            "add $_SVC_TUNNEL default") touch "$enabled" ;;
+                            "del $_SVC_TUNNEL default") rm "$enabled" ;;
+                            'show default') if [[ -e $enabled ]]; then printf '%s | default\n' "$_SVC_TUNNEL"; fi ;;
+                            *) return 99 ;;
+                        esac
+                    }
+                    sleep() { :; }
+                    config_apply() { printf 'new-config' > "$CONFIG_FILE"; }
+                    fw_reconcile() { printf 'firewall\n' >> "$events"; return 1; }
+                    st_persist() { printf 'persist\n' >> "$events"; return 1; }
+                    restart_tunnel() {
+                        config_apply && svc_apply_tunnel && _argo_activate_tunnel restart && _commit_state_and_firewall
+                    }
+                    if [[ $mode == restart ]]; then
+                        _transaction_run 'restart tunnel' restart_tunnel
+                    else
+                        module_argo_enable
+                    fi
+                '''],
+                cwd=ROOT,
+                env={**sandbox.environment(), 'mode': mode},
+                text=True, capture_output=True, timeout=20, check=False,
+            )
+            work = sandbox.root / 'etc/xray2go'
+            init_script = sandbox.root / 'etc/init.d/tunnel2go'
+            running = work / 'tunnel.running'
+            events = (work / 'events').read_text().splitlines()
+            snapshots = list(work.glob('.txn_*'))
+            diagnostic = (mode, events, cp.stdout, cp.stderr)
+            assert cp.returncode == (130 if mode == 'signal' else 1), diagnostic
+            expected = ['restart' if mode == 'restart' else 'start']
+            if mode != 'signal':
+                expected.append('persist')
+            if mode != 'already-active':
+                expected.append('stop-with-init')
+            assert events == expected, diagnostic
+            if mode in ('stop-fails', 'still-running'):
+                assert init_script.is_file() and running.is_file() and len(snapshots) == 1, diagnostic
+                assert (work / 'config.json').read_text() == 'new-config', diagnostic
+                assert '停止状态无法确认' in cp.stderr, diagnostic
+            else:
+                assert not snapshots and (work / 'config.json').read_text() == 'old-config', diagnostic
+                if mode == 'already-active':
+                    assert init_script.read_text() == 'old-init' and running.is_file(), diagnostic
+                    assert (work / 'tunnel.enabled').is_file(), diagnostic
+                else:
+                    assert not init_script.exists() and not running.exists(), diagnostic
+                    assert not (work / 'tunnel.enabled').exists(), diagnostic
+
+
 def test_argo_install_tunnel_failure_rolls_back_before_state_commit():
     cp = run_bash_result("""
         source ./xray_2go.sh
@@ -1753,6 +3805,7 @@ def test_argo_install_tunnel_failure_rolls_back_before_state_commit():
         _fw_select_backend() { printf ufw; }
         svc_exec() { return 1; }
         svc_is_enabled() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_exec_mut() { :; }
         ufw() {
             case "$*" in
@@ -1797,26 +3850,31 @@ st_init >/dev/null 2>&1
 st_set '.argo.enabled = true' >/dev/null
 st_persist >/dev/null 2>&1
 _SERVICE_ACTIVE=1
-_SERVICE_ENABLED=1
 is_systemd() { return 0; }
+boot="$_SVC_SYSTEMD_DIR/multi-user.target.wants/$_SVC_TUNNEL.service"
+mkdir -p "${boot%/*}"
+_svc_tpl_tunnel_systemd credentials > "$_SVC_SYSTEMD_DIR/$_SVC_TUNNEL.service"
+ln -s "../$_SVC_TUNNEL.service" "$boot"
 systemctl() { :; }
+_fw_restore_managed_snapshot() { :; }
 svc_exec() { [[ $1 == status && $2 == "$_SVC_TUNNEL" && $_SERVICE_ACTIVE == 1 ]] || return 3; }
-svc_is_enabled() { [[ $1 == "$_SVC_TUNNEL" && $_SERVICE_ENABLED == 1 ]]; }
+svc_enabled_state() {
+    if [[ $1 == "$_SVC_TUNNEL" && -L $boot ]]; then printf enabled; else printf disabled; fi
+}
 svc_exec_mut() {
     [[ $2 == "$_SVC_TUNNEL" ]] || return 1
     case "$1" in
-        restart) _SERVICE_ACTIVE=0; return 0 ;;
+        restart) : > "$WORK_DIR/restart-attempted"; _SERVICE_ACTIVE=0; return 0 ;;
         start) _SERVICE_ACTIVE=1; return 0 ;;
         stop) _SERVICE_ACTIVE=0; return 0 ;;
-        enable) _SERVICE_ENABLED=1; return 0 ;;
-        disable) _SERVICE_ENABLED=0; return 0 ;;
     esac
     return 1
 }
 svc_verify_health() { printf 'argo-health-called\\n'; return 1; }
 module_argo_restart >/dev/null 2>&1
 _rc=$?
-printf 'rc=%s active=%s enabled=%s\\n' "${_rc}" "${_SERVICE_ACTIVE}" "${_SERVICE_ENABLED}"
+[[ -f $WORK_DIR/restart-attempted && -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]] || exit 91
+printf 'rc=%s active=%s enabled=%s\\n' "${_rc}" "${_SERVICE_ACTIVE}" "$(svc_enabled_state "$_SVC_TUNNEL")"
 """,
             ],
             cwd=ROOT,
@@ -1830,7 +3888,7 @@ printf 'rc=%s active=%s enabled=%s\\n' "${_rc}" "${_SERVICE_ACTIVE}" "${_SERVICE
 
     assert_true(cp.returncode == 0, f"Argo restart rollback probe process failed: {cp.stdout}")
     assert_true(
-        "rc=1 active=1 enabled=1" in cp.stdout,
+        "rc=1 active=1 enabled=enabled" in cp.stdout,
         f"Argo restart health failure must restore service lifecycle state: {cp.stdout}",
     )
 
@@ -2159,6 +4217,7 @@ def test_socks_runtime_actions_have_single_canonical_owner():
                 "bash",
                 "-lc",
                 "source ./xray_2go.sh; "
+                "svc_enabled_state() { printf disabled; }; "
                 "set -e; "
                 "mkdir -p \"${WORK_DIR}\"; "
                 "st_init; "
@@ -2205,6 +4264,7 @@ def test_runtime_port_actions_have_single_canonical_owner():
                 "fw_reconcile() { :; }; "
                 "config_print_nodes() { :; }; "
                 "port_mgr_in_use() { return 1; }; "
+                "svc_enabled_state() { printf disabled; }; "
                 "prompt() { printf -v \"$2\" '%s' 2443; }; "
                 "module_update_port_action reality tcp; "
                 "printf 'reality=%s\\n' \"$(port_of reality)\"; "
@@ -2234,6 +4294,7 @@ def test_runtime_listen_actions_have_single_canonical_owner():
                 "bash",
                 "-lc",
                 "source ./xray_2go.sh; "
+                "svc_enabled_state() { printf disabled; }; "
                 "set -e; "
                 "mkdir -p \"${WORK_DIR}\"; "
                 "st_init; "
@@ -2323,6 +4384,7 @@ def test_runtime_argo_field_actions_have_single_canonical_owner():
 def test_runtime_enable_paths_no_longer_depend_on_removed_ask_helpers():
     out = run_bash("""
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init
         config_apply() { return 0; }
         st_persist() { return 0; }
@@ -2349,6 +4411,7 @@ def test_runtime_enable_paths_no_longer_depend_on_removed_ask_helpers():
 def test_runtime_dispatch_supports_reality_and_vltcp_update_port():
     out = run_bash("""
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init
         config_apply() { return 0; }
         st_persist() { return 0; }
@@ -2405,6 +4468,7 @@ def test_state_get_preserves_false_and_zero_values():
 def test_runtime_edits_use_locked_enablement_and_split_prerequisites():
     run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         st_set '.socks.enabled=false | .argo.enabled=true | .argo.protocol="xhttp" |
@@ -2438,6 +4502,7 @@ def test_runtime_edits_use_locked_enablement_and_split_prerequisites():
 def test_failed_firewall_cleanup_restores_module_and_keeps_rule_record():
     run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         st_set '.socks.enabled = true'
@@ -2486,6 +4551,7 @@ def test_transaction_rollback_preserves_normalized_state():
 def test_cforigin_rejects_hostname_drift_and_mismatched_private_key():
     run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         mkdir -p "$WORK_DIR"
         openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=old.fixture.invalid \
@@ -2511,6 +4577,7 @@ def test_cforigin_rejects_hostname_drift_and_mismatched_private_key():
 def test_managed_certificates_survive_module_removal_and_are_cleaned_on_uninstall():
     run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         legacy="$_CERT_DIR/legacy.fixture.invalid"
@@ -2546,15 +4613,91 @@ def test_managed_certificates_survive_module_removal_and_are_cleaned_on_uninstal
     ''')
 
 
+def test_uninstall_rejects_invalid_certificate_ownership_state():
+    for damage in ('malformed', 'empty', 'nonobject', 'read_error', 'link', 'dangling', 'directory', 'fifo'):
+        cp = run_bash_result(r'''
+            source ./xray_2go.sh
+            set -e
+            cert="$_CERT_DIR/issued.fixture.invalid"
+            backup="$STATE_FILE.fixture.bak"
+            mkdir -p "$cert" "$PLUGIN_DIR" "$(dirname "$SELF_DEST")"
+            printf '{"_managed_cert_domains":["issued.fixture.invalid"]}\n' > "$backup"
+            cp "$backup" "$WORK_DIR/expected-backup"
+            printf cert > "$cert/fullchain.pem"
+            printf key > "$cert/privkey.pem"
+            printf '# xray-2go plugin: argo\n' > "$PLUGIN_DIR/argo.sh"
+            printf config > "$CONFIG_FILE"
+            cp ./xray_2go.sh "$SELF_DEST"
+            cp "$SELF_DEST" "$SELF_DEST.bak"
+            ln -s xray2go "$SHORTCUT"
+            case "$damage" in
+                malformed) printf '{"_managed_cert_domains":[' > "$STATE_FILE" ;;
+                empty) : > "$STATE_FILE" ;;
+                nonobject) printf '[]\n' > "$STATE_FILE" ;;
+                read_error) cp "$backup" "$STATE_FILE" ;;
+                link) ln -s "$backup" "$STATE_FILE" ;;
+                dangling) ln -s "$WORK_DIR/missing" "$STATE_FILE" ;;
+                directory) mkdir "$STATE_FILE" ;;
+                fifo) mkfifo "$STATE_FILE" ;;
+            esac
+            cp -a "$STATE_FILE" "$WORK_DIR/expected-state"
+            _uninstall_service_is_managed() { [[ $1 == "$_SVC_XRAY" ]] || return 2; }
+            _svc_stop_and_disable() { touch "$WORK_DIR/service-called"; }
+            _svc_remove_units() { :; }
+            is_systemd() { return 1; }
+            fw_force_cleanup() { touch "$WORK_DIR/firewall-called"; }
+            lifecycle_rollback_sysctl() { :; }
+            lifecycle_rollback_hosts() { :; }
+            jq() {
+                if [[ ${!#} == "$STATE_FILE" ]]; then
+                    touch "$WORK_DIR/read-attempt"
+                    # Keep a regression from blocking on the FIFO; simulate an I/O
+                    # error for a regular file even when the probe runs as root.
+                    case "$damage" in
+                        fifo) return 8 ;;
+                        read_error) printf '{}\n'; return 9 ;;
+                    esac
+                fi
+                command jq "$@"
+            }
+            if with_lock _module_xray_uninstall_locked; then
+                if [[ ! -e $STATE_FILE && ! -L $STATE_FILE && ! -e $backup &&
+                      ! -e $_UNINSTALL_PENDING && ! -e $SELF_DEST && -f $cert/fullchain.pem ]]; then
+                    printf 'INVALID_STATE_ERASED_UNINSTALL_EVIDENCE\n'
+                fi
+                exit 60
+            fi
+            if _uninstall_managed_files; then exit 61; fi
+            [[ ! -e $WORK_DIR/service-called && ! -e $WORK_DIR/firewall-called ]]
+            case "$damage" in
+                link|dangling)
+                    [[ -L $STATE_FILE && $(readlink "$STATE_FILE") == "$(readlink "$WORK_DIR/expected-state")" &&
+                       ! -e $WORK_DIR/read-attempt ]] ;;
+                directory) [[ -d $STATE_FILE && ! -e $WORK_DIR/read-attempt ]] ;;
+                fifo) [[ -p $STATE_FILE && ! -e $WORK_DIR/read-attempt ]] ;;
+                *) [[ -f $WORK_DIR/read-attempt ]]; cmp -s "$STATE_FILE" "$WORK_DIR/expected-state" ;;
+            esac
+            cmp -s "$backup" "$WORK_DIR/expected-backup"
+            [[ -f $_UNINSTALL_PENDING && -L $SHORTCUT ]]
+            cmp -s ./xray_2go.sh "$SELF_DEST"
+            cmp -s ./xray_2go.sh "$SELF_DEST.bak"
+            [[ $(<"$cert/fullchain.pem") == cert && $(<"$cert/privkey.pem") == key &&
+               $(<"$CONFIG_FILE") == config && -f $PLUGIN_DIR/argo.sh ]]
+        '''.replace('set -e', f'set -e\ndamage={damage}', 1))
+        assert cp.returncode == 0, (damage, cp.returncode, cp.stdout)
+
+
 def test_uninstall_retries_failed_firewall_and_preserves_external_files():
     cp = run_bash_result(r"""
         source ./xray_2go.sh
         mkdir -p "$WORK_DIR" "$(dirname "$SELF_DEST")" "$HOME/.cloudflared"
         printf '%s\n' 'ufw:39091/tcp' > "$_FW_RULES_FILE"
-        printf fixture > "$SELF_DEST"
+        cp ./xray_2go.sh "$SELF_DEST"
         printf fixture > "$CONFIG_FILE"
         printf external > "$HOME/.cloudflared/independent.json"
         printf external > "$WORK_DIR/imported.pem"
+        _G_INIT_SYS=openrc
+        rc-service() { return 1; }
         mkdir -p "$PLUGIN_DIR" "$_CERT_DIR/issued.fixture.invalid"
         printf '# xray-2go plugin: argo\n' > "$PLUGIN_DIR/argo.sh"
         printf '# independent plugin\n' > "$PLUGIN_DIR/custom.sh"
@@ -2600,6 +4743,8 @@ def test_deployment_status_agrees_across_menu_workbench_and_first_deploy():
         unit_present=0 load_state=not-found show_rc=0
         systemctl() {
             case "$*" in
+                "is-enabled $_SVC_XRAY"|"is-enabled $_SVC_TUNNEL")
+                    printf 'disabled\n'; return 1 ;;
                 'is-active --quiet xray2go') return "$query_rc" ;;
                 'cat xray2go') [[ $unit_present == 1 ]] ;;
                 'show --property=LoadState --value xray2go.service')
@@ -2609,6 +4754,12 @@ def test_deployment_status_agrees_across_menu_workbench_and_first_deploy():
             esac
         }
         rc-service() { [[ $* == 'xray2go status' ]] && return "$query_rc"; return 99; }
+        rc-update() {
+            case "$*" in
+                'show default') printf 'fixture-peer | default\n' ;;
+                *) return 99 ;;
+            esac
+        }
         preset_apply_reality_tcp_default() { :; }
         install_plan_validate() { :; }
         module_xray_install_core() { printf 'INSTALL_ATTEMPT=%s\n' "$case_name"; return 1; }
@@ -2695,6 +4846,7 @@ def test_binary_alone_does_not_block_first_deploy():
 def test_first_deploy_refresh_failure_keeps_reusable_binary():
     cp = run_bash_result(r"""
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init || exit 1
         mkdir -p "$(dirname "$XRAY_BIN")" || exit 1
         printf 'binary fixture' > "$XRAY_BIN"
@@ -2725,6 +4877,7 @@ def test_install_plan_rejects_unconfigured_argo():
 def test_install_completion_only_reports_success_after_core_commit():
     cp = run_bash_result(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         _G_INIT_SYS=openrc
         svc_exec() { [[ $1 == status ]] && return 1; return 0; }
         install_plan_validate() { return 0; }
@@ -2931,6 +5084,7 @@ def test_argo_transport_changes_reconcile_split_listener():
         svc_apply_tunnel() { :; }
         svc_exec() { return 1; }
         svc_is_enabled() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_exec_mut() { :; }
         svc_verify_health() { :; }
         argo_check_health() { :; }
@@ -2968,6 +5122,7 @@ def test_argo_transport_changes_reconcile_split_listener():
 def test_argo_xhttp_menu_and_runtime_rollback():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         st_set '.argo.enabled=true | .argo.protocol="xhttp" | .reality.enabled=true'
@@ -3168,6 +5323,7 @@ def test_help_runs_before_privileged_setup():
 def test_argo_enable_rolls_back_on_start_failure():
     cp = run_bash_result("""
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         _G_STATE="${_STATE_DEFAULT}"
         _st_normalize_schema >/dev/null
         st_set '.argo.enabled = false' >/dev/null
@@ -3190,6 +5346,7 @@ def test_argo_enable_rolls_back_on_start_failure():
 def test_argo_enable_health_failure_rolls_back():
     cp = run_bash_result("""
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         _G_STATE="${_STATE_DEFAULT}"
         _st_normalize_schema >/dev/null
         st_set '.argo.enabled = false' >/dev/null
@@ -3237,6 +5394,7 @@ _SERVICE_ACTIVE=0
 _SERVICE_ENABLED=0
 svc_exec() { [ "$1" = status ] && [ "${_SERVICE_ACTIVE}" = 1 ]; }
 svc_is_enabled() { [ "${_SERVICE_ENABLED}" = 1 ]; }
+svc_enabled_state() { if [[ $_SERVICE_ENABLED == 1 ]]; then printf enabled; else printf disabled; fi; }
 config_apply() {
     printf 'new-config' > "${CONFIG_FILE}"
     printf 'iptables:9999/tcp\\n' > "${_FW_RULES_FILE}"
@@ -3301,6 +5459,7 @@ def test_transaction_retains_snapshot_when_restore_fails():
                     source ./xray_2go.sh
                     mkdir -p "${WORK_DIR}"
                     printf 'original\n' > "${CONFIG_FILE}"
+                    svc_enabled_state() { printf disabled; }
                     _transaction_restore_files() { return 1; }
                     apply_failure() {
                         printf 'invalid\n' > "${CONFIG_FILE}"
@@ -3325,6 +5484,13 @@ def test_transaction_retains_snapshot_when_restore_fails():
 def test_xray_manual_restart_holds_deployment_lock():
     run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() {
+            case "$1" in
+                "$_SVC_XRAY") printf enabled ;;
+                "$_SVC_TUNNEL") printf disabled ;;
+                *) return 2 ;;
+            esac
+        }
         set -e
         mkdir -p "${WORK_DIR}"
         printf 'config\n' > "${CONFIG_FILE}"
@@ -3348,6 +5514,7 @@ def test_transaction_interrupt_restores_files_and_state():
                 "source ./xray_2go.sh\n"
                 "mkdir -p \"${WORK_DIR}\"\n"
                 "printf 'old-config\\n' > \"${CONFIG_FILE}\"\n"
+                "svc_enabled_state() { printf disabled; }\n"
                 "_G_STATE=\"${_STATE_DEFAULT}\"\n"
                 "_st_normalize_schema >/dev/null\n"
                 "st_set '.argo.enabled = false' >/dev/null\n"
@@ -3384,6 +5551,7 @@ def test_concurrent_transactions_serialize_failure_and_commit():
             "mkdir -p \"${WORK_DIR}\"\n"
             "_G_STATE=\"${_STATE_DEFAULT}\"\n"
             "_st_normalize_schema >/dev/null\n"
+            "svc_enabled_state() { printf disabled; }\n"
             "_probe() {\n"
             "    printf '%s-start\\n' \"${LABEL}\" >> \"${WORK_DIR}/timeline\"\n"
             "    printf '%s\\n' \"${LABEL}\" > \"${CONFIG_FILE}\"\n"
@@ -3446,6 +5614,7 @@ printf 'nft:1080/tcp\\n' > "${_FW_RULES_FILE}"
 printf '1080\\n' > "${_FW_PORTS_FILE}"
 _SERVICE_ACTIVE=1
 _SERVICE_ENABLED=1
+svc_enabled_state() { if [[ $_SERVICE_ENABLED == 1 ]]; then printf enabled; else printf disabled; fi; }
 svc_exec() { [ "$1" = status ] && [ "${_SERVICE_ACTIVE}" = 1 ]; }
 svc_is_enabled() { [ "${_SERVICE_ENABLED}" = 1 ]; }
 svc_exec_mut() {
@@ -3519,25 +5688,31 @@ printf 'old-json' > "${WORK_DIR}/tunnel.json"
 printf 'nft:1080/tcp\\n' > "${_FW_RULES_FILE}"
 printf '1080\\n' > "${_FW_PORTS_FILE}"
 _SERVICE_ACTIVE=1
-_SERVICE_ENABLED=1
-svc_exec() { [ "$1" = status ] && [ "${_SERVICE_ACTIVE}" = 1 ]; }
-svc_is_enabled() { [ "${_SERVICE_ENABLED}" = 1 ]; }
+boot="$_SVC_SYSTEMD_DIR/multi-user.target.wants/$_SVC_TUNNEL.service"
+mkdir -p "${boot%/*}"
+ln -s "../$_SVC_TUNNEL.service" "$boot"
 svc_exec_mut() {
     case "$1" in
-        disable) _SERVICE_ENABLED=0; return 0 ;;
-        stop) _SERVICE_ACTIVE=0; return 0 ;;
-        enable) _SERVICE_ENABLED=1; return 0 ;;
-        start) _SERVICE_ACTIVE=1; return 0 ;;
+        disable) rm -- "$boot" ;;
+        stop) _SERVICE_ACTIVE=0 ;;
+        start) _SERVICE_ACTIVE=1 ;;
+        *) return 1 ;;
     esac
-    return 1
 }
 is_systemd() { return 0; }
-svc_exec() { [[ $1 != status || $_SERVICE_ACTIVE == 1 ]] || return 3; }
+svc_exec() { [[ $1 != status || $2 == "$_SVC_TUNNEL" && $_SERVICE_ACTIVE == 1 ]] || return 3; }
 systemctl() { return 0; }
-config_apply() { return 1; }
+svc_enabled_state() {
+    if [[ $1 == "$_SVC_TUNNEL" && -L $boot ]]; then printf enabled; else printf disabled; fi
+}
+config_apply() { : > "$WORK_DIR/commit-attempted"; return 1; }
 fw_reconcile() { return 0; }
+_fw_restore_managed_snapshot() { :; }
 module_argo_uninstall >/dev/null 2>&1
 _rc=$?
+[[ -f $WORK_DIR/commit-attempted && -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]] || exit 91
+_SERVICE_ENABLED=0
+[[ ! -L $boot ]] || _SERVICE_ENABLED=1
 printf 'rc=%s memory=%s state=%s argo=%s service=%s env=%s yml=%s json=%s fw=%s ports=%s active=%s enabled=%s\\n' \\
     "${_rc}" \\
     "$(printf '%s' "${_G_STATE}" | jq -r '.argo.enabled')" \\
@@ -3687,6 +5862,7 @@ def test_reality_xhttp_workbench_profiles_and_legacy_transport():
         printf 'OUTBOUND=%s\n' "$(_reality_xhttp_export_json | jq -c .)"
         st_persist
         config_apply() { _plg_reality_inbound > "$CONFIG_FILE"; }
+        svc_enabled_state() { printf disabled; }
         fw_reconcile() { [[ $(st_get '.reality.xhttp.mode') != stream-up ]]; }
         _reality_xhttp_set_profile 1 '{"mode":"packet-up","server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":6}}}'
         jq -e '.streamSettings.xhttpSettings.mode == "packet-up"' "$CONFIG_FILE" >/dev/null
@@ -3814,6 +5990,7 @@ def test_cforigin_xhttp_menu_profiles_and_links():
 def test_cforigin_xhttp_runtime_profile_rolls_back():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         st_set '.cforigin.enabled=true | .cforigin.protocol="xhttp"'
@@ -3895,6 +6072,7 @@ def test_illegal_trojan_transport_state_does_not_lock_config_synthesis():
 def test_argo_draft_and_runtime_transport_edits_share_field_rules():
     run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         st_set '.argo.enabled = true | .argo.protocol = "xhttp" | .argo.auth_protocol = "vless"'
@@ -4129,6 +6307,7 @@ def test_trojan_password_entry_is_wired_into_menu_and_uses_secret_prompt():
 def test_runtime_trojan_password_update_is_dispatchable_and_persists():
     out = run_bash("""
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init >/dev/null 2>&1
         st_set '.argo.enabled = true | .argo.protocol = "ws" | .argo.auth_protocol = "trojan" | .argo.trojan_password = ""' >/dev/null
         argo_apply_fixed_tunnel_from_state() { return 0; }
@@ -4654,6 +6833,7 @@ svc_exec() {
     esac
 }
 svc_is_enabled() { [ "${_SERVICE_ENABLED}" = 1 ]; }
+svc_enabled_state() { if [[ $_SERVICE_ENABLED == 1 ]]; then printf enabled; else printf disabled; fi; }
 svc_exec_mut() {
     case "$1" in
         start) _SERVICE_ACTIVE=1 ;;
@@ -4796,6 +6976,7 @@ svc_exec() {
     esac
 }
 svc_is_enabled() { [ "${_SERVICE_ENABLED}" = 1 ]; }
+svc_enabled_state() { if [[ $_SERVICE_ENABLED == 1 ]]; then printf enabled; else printf disabled; fi; }
 svc_exec_mut() {
     case "$1" in
         start) _SERVICE_ACTIVE=1 ;;
@@ -5180,6 +7361,7 @@ def test_ss2022_draft_disable_and_reenable_preserves_legacy_credentials():
 def test_ss2022_runtime_switch_and_rotation_preserve_profile():
     run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         _ss2022_update_credentials install 2022-blake3-aes-256-gcm dual
@@ -5187,6 +7369,7 @@ def test_ss2022_runtime_switch_and_rotation_preserve_profile():
         st_persist
         plugin_refresh_runtime
         config_apply() { plugin_call ss2022 inbound > "$CONFIG_FILE"; }
+        fw_reconcile() { :; }
         config_print_nodes() { :; }
         prompt() { printf -v "$2" '%s' "$selection"; }
         selection=3
@@ -5208,6 +7391,7 @@ def test_ss2022_runtime_switch_and_rotation_preserve_profile():
 def test_port_update_starts_transaction_before_state_mutation():
     out = run_bash("""
 source ./xray_2go.sh
+svc_enabled_state() { printf disabled; }
 _G_STATE="$_STATE_DEFAULT"
 _st_normalize_schema >/dev/null
 rm -f "$STATE_FILE"
@@ -5234,6 +7418,7 @@ grep -q 'Shadowsocks 2022 端口已更新: 10007（TCP/UDP）' "$_msg_file" && p
 def test_transaction_refreshes_state_after_lock():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init || exit 1
         st_set '.cforigin.path="/before" | .cforigin.domain="before.example.net"'
         st_persist || exit 1
@@ -5249,6 +7434,7 @@ def test_transaction_refreshes_state_after_lock():
 def test_cforigin_field_save_rolls_back():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init || exit 1
         st_set '.cforigin.enabled=true | .cforigin.path="/before"' || exit 1
         st_persist || exit 1
@@ -5268,6 +7454,7 @@ def test_cforigin_field_save_rolls_back():
 def test_argo_runtime_publish_restores_failed_token_switch():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init || exit 1
         st_set '.argo.enabled=true | .argo.domain="argo.fixture.invalid" | .ports.argo=29991' || exit 1
         st_persist || exit 1
@@ -5305,17 +7492,21 @@ def test_argo_runtime_switch_requires_local_health_before_commit():
             "$CONFIG_FILE" "$_FW_RULES_FILE" "$_FW_PORTS_FILE")
         for file in "${files[@]}"; do cp "$file" "$file.before" || exit 1; done
 
-        active=1 enabled=0 restarts=0 probes=0 reconciles=0
+        active=1 restarts=0 probes=0 reconciles=0
         is_systemd() { return 0; }
+        boot="$_SVC_SYSTEMD_DIR/multi-user.target.wants/$_SVC_TUNNEL.service"
+        mkdir -p "${boot%/*}"
+        _svc_tpl_tunnel_systemd credentials > "$_SVC_SYSTEMD_DIR/$_SVC_TUNNEL.service"
         svc_exec() { [[ $1 == status && $2 == "$_SVC_TUNNEL" && $active == 1 ]] || return 3; }
-        svc_is_enabled() { [[ $1 == "$_SVC_TUNNEL" && $enabled == 1 ]]; }
+        svc_enabled_state() {
+            if [[ $1 == "$_SVC_TUNNEL" && -L $boot ]]; then printf enabled; else printf disabled; fi
+        }
         svc_exec_mut() {
             [[ $2 == "$_SVC_TUNNEL" ]] || return 1
             case "$1" in
                 enable)
                     [[ $failure != enable ]] || return 1
-                    enabled=1 ;;
-                disable) enabled=0 ;;
+                    ln -s "../$_SVC_TUNNEL.service" "$boot" ;;
                 start)
                     [[ -f "$WORK_DIR/tunnel.json" && $(<"$_ARGO_ENV_FILE") == 'old env' ]] || return 1
                     active=1 ;;
@@ -5339,12 +7530,13 @@ def test_argo_runtime_switch_requires_local_health_before_commit():
         for failure in health enable; do
             if module_argo_update_auth; then printf 'COMMITTED_%s\n' "$failure"; exit 0; fi
             for file in "${files[@]}"; do cmp -s "$file" "$file.before" || exit 1; done
-            [[ -z $(st_get '.argo.token') && $active == 1 && $enabled == 0 ]] || exit 1
+            [[ -z $(st_get '.argo.token') && $active == 1 && ! -L $boot ]] || exit 1
             [[ $restarts == 1 && $probes == 0 && $reconciles == 0 ]] || exit 1
+            [[ -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]] || exit 1
         done
         failure=none
         module_argo_update_auth || exit 1
-        [[ $restarts == 2 && $active == 1 && $enabled == 1 && $probes == 1 && $reconciles == 1 ]] || exit 1
+        [[ $restarts == 2 && $active == 1 && -L $boot && $probes == 1 && $reconciles == 1 ]] || exit 1
         jq -e '.argo.token | length == 120' "$STATE_FILE" >/dev/null || exit 1
         printf 'HEALTH_CHECKED_BEFORE_COMMIT\n'
     ''', timeout=45)
@@ -5355,6 +7547,7 @@ def test_argo_runtime_switch_requires_local_health_before_commit():
 def test_cforigin_plan_defers_certificate_issuance():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init || exit 1
         _G_INIT_SYS=openrc
         svc_exec() { [[ $1 == status ]] && return 1; return 0; }
@@ -5405,6 +7598,7 @@ def test_cforigin_plan_defers_certificate_issuance():
 def test_direct_h3_certificate_validation_and_rollback():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         mkdir -p "$WORK_DIR"
@@ -5483,6 +7677,7 @@ XRAY
             is_openrc() { return 1; }
             svc_exec() { [[ $1 == status && $2 == "$_SVC_XRAY" ]]; }
             svc_is_enabled() { [[ $1 == "$_SVC_XRAY" ]]; }
+            svc_enabled_state() { if [[ $1 == "$_SVC_XRAY" ]]; then printf enabled; else printf disabled; fi; }
             svc_apply_xray() { return 0; }
             svc_reload_daemon() { return 0; }
             svc_verify_health() { return 0; }
@@ -5568,6 +7763,7 @@ def test_runtime_tls_rotation_reloads_an_enabled_peer_of_the_edited_inbound():
         st_persist
         svc_status() { [[ $1 == "$_SVC_XRAY" ]]; }
         svc_enabled_status() { [[ $1 == "$_SVC_XRAY" ]]; }
+        svc_enabled_state() { if [[ $1 == "$_SVC_XRAY" ]]; then printf enabled; else printf disabled; fi; }
         svc_reload_daemon() { return 0; }
         svc_exec_mut() { [[ $1 == restart && $2 == "$_SVC_XRAY" ]]; }
         svc_verify_health() { return 0; }
@@ -5633,6 +7829,7 @@ def test_console_cert_reconfirms_when_the_enabled_peer_changes_after_preview():
         st_persist
         svc_status() { return 1; }
         svc_enabled_status() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_reload_daemon() { return 0; }
         svc_exec_mut() { exit 84; }
         fw_reconcile() { exit 85; }
@@ -5683,6 +7880,7 @@ def test_console_cert_reconfirms_after_another_session_replaces_retained_files()
         st_persist
         svc_status() { return 1; }
         svc_enabled_status() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_reload_daemon() { return 0; }
         svc_exec_mut() { exit 81; }
         fw_reconcile() { exit 82; }
@@ -5725,6 +7923,7 @@ def test_config_failed_diagnostic_survives_rollback_and_reports_save_failure():
         is_openrc() { return 1; }
         svc_exec() { return 1; }
         svc_is_enabled() { return 1; }
+        svc_enabled_state() { printf disabled; }
         svc_reload_daemon() { return 0; }
         fw_reconcile() { return 0; }
         config_synthesize() { printf '%s\n' "$candidate"; }
@@ -5749,6 +7948,7 @@ def test_config_failed_diagnostic_survives_rollback_and_reports_save_failure():
 def test_direct_h3_plan_defers_certificate_issuance():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         set -e
         st_init
         _G_INIT_SYS=openrc
@@ -5877,6 +8077,7 @@ def test_argo_cleanup_and_host_restoration_report_failure():
 def test_argo_unchanged_credentials_skip_apply_and_health_probe():
     run_bash(r"""
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init
         st_set '.argo.enabled = true | .argo.protocol = "ws" |
                 .argo.auth_protocol = "trojan" | .argo.trojan_password = "fixture_password"'
@@ -5923,6 +8124,7 @@ def test_port_prompt_distinguishes_eof_from_blank():
 def test_workbench_feedback_stays_visible_without_extra_pause():
     out = run_bash(r'''
         source ./xray_2go.sh
+        svc_enabled_state() { printf disabled; }
         st_init
         st_set '.cforigin.enabled=false | .cforigin.protocol="ws"'
         st_persist
@@ -6157,7 +8359,7 @@ _menu_certificates cforigin 1 <<< $'1\nbad domain\n\n\ninvalid-email\nadmin@demo
     assert_true('fixture-token' not in out and '签发证书）：已恢复变更前的配置与服务状态' in out, out)
 
 
-def _console_pty(sandbox, script, exchanges):
+def _console_pty(sandbox, script, exchanges, exit_code=0):
     import errno
     import os
     import pty
@@ -6193,11 +8395,13 @@ def _console_pty(sandbox, script, exchanges):
             stop = len(pending) if needle is None else pending.index(needle) + len(needle)
             pages.append(pending[:stop].decode(errors='replace'))
             pending = pending[stop:]
-            if answer is not None:
+            if isinstance(answer, bytes):
+                os.write(fd, answer)
+            elif answer is not None:
                 os.write(fd, (answer + '\n').encode())
         _, status = os.waitpid(pid, 0)
         reaped = True
-        assert os.waitstatus_to_exitcode(status) == 0
+        assert os.waitstatus_to_exitcode(status) == exit_code, pages
         return pages
     finally:
         if not reaped:
@@ -6205,6 +8409,36 @@ def _console_pty(sandbox, script, exchanges):
                 os.killpg(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
         os.close(fd)
+
+
+def test_runtime_script_update_pty_keeps_terminal_and_ctrl_c():
+    with XraySandbox() as sandbox:
+        pages = _console_pty(sandbox, _SCRIPT_UPDATE_FIXTURE + r'''
+            cat > "$WORK_DIR/candidate-hooks" <<'HOOKS'
+check_root() { :; }
+platform_detect_init() { :; }
+platform_preflight() {
+    [[ -t 0 && -t 1 ]] || return 91
+    local answer
+    prompt 'startup tty: ' answer && [[ $answer == ready ]]
+}
+st_init() { :; }
+plugin_refresh_runtime() { :; }
+cli_dispatch() {
+    local answer
+    prompt 'menu tty: ' answer && [[ $answer == menu ]] || return 92
+    prompt 'press Ctrl-C: ' answer
+}
+HOOKS
+            module_config_update_shortcut || :
+            echo 'old menu resumed'
+        ''', [('startup tty:', 'ready'), ('menu tty:', 'menu'), ('press Ctrl-C:', b'\x03')], exit_code=130)
+        assert 'old menu resumed' not in ''.join(pages)
+        assert '已中断' in pages[-1], pages
+        install = sandbox.root / 'usr/local/bin'
+        assert (install / 's').readlink() == Path('xray2go')
+        assert (install / 'xray2go.bak').read_text() == 'current\n'
+        assert 'XRAY2GO_UPDATE_HANDSHAKE=2' in (install / 'xray2go').read_text()
 
 
 def test_console_pty_deployment_preview_and_pending_uninstall():
@@ -6403,6 +8637,452 @@ def test_common_module_actions_are_owned_by_registry_metadata():
     assert_true("module_registry_dispatch_common" in dispatch_body, "common module actions must use registry dispatch")
     for token in ["argo:menu)", "argo:restart)", "argo:show)", "argo:enable)", "argo:disable)", "argo:uninstall)", "argo:update_port)", "socks:menu)", "http:enable)"]:
         assert_true(token not in dispatch_body, f"common action remains hardcoded in module_dispatch: {token}")
+
+def test_init_detection_rejects_unusable_managers_before_startup_writes():
+    run_bash(r'''
+        source ./xray_2go.sh
+        check_root() { :; }
+        cat() {
+            if [[ $1 == /proc/1/comm ]]; then printf '%s\n' "$pid1";
+            else command cat "$@"; fi
+        }
+        command() {
+            if [[ $1 == -v ]]; then
+                case $2 in
+                    systemctl) [[ $tools == systemd ]]; return ;;
+                    rc-service) [[ $tools == openrc || $tools == service-only ]]; return ;;
+                    rc-update) [[ $tools == openrc || $tools == partial ]]; return ;;
+                esac
+            fi
+            builtin command "$@"
+        }
+        platform_preflight() { touch "$WORK_DIR/unexpected-preflight"; return 23; }
+        _module_xray_uninstall_locked() { touch "$WORK_DIR/unexpected-uninstall"; return 24; }
+        prompt() { if [[ $1 == '选择操作'* ]]; then printf -v "$2" 1; else printf -v "$2" y; fi; }
+        mkdir -p "$WORK_DIR" "$_X2G_ROOT/run/openrc"
+        for spec in 'runit partial yes' 'runit openrc yes' 'systemd partial yes' \
+                    'init partial yes' 'init service-only yes' 'init openrc no' \
+                    'openrc-init partial yes' 'openrc-init service-only yes' 'unknown openrc yes'; do
+            read -r pid1 tools marker <<< "$spec"
+            if [[ $marker == yes ]]; then printf 'default\n' > "$_X2G_ROOT/run/openrc/softlevel";
+            else : > "$_X2G_ROOT/run/openrc/softlevel"; fi
+            for pending in no yes; do
+                if [[ $pending == yes ]]; then printf keep-pending > "$_UNINSTALL_PENDING";
+                else rm -f "$_UNINSTALL_PENDING"; fi
+                for lock in no yes; do
+                    if [[ $lock == yes ]]; then printf keep-lock > "$_LOCK_FILE";
+                    else rm -f "$_LOCK_FILE"; fi
+                    before_lock=$(stat -c '%s:%y:%z' "$_LOCK_FILE" 2>/dev/null || true)
+                    before_pending=$(stat -c '%s:%y:%z' "$_UNINSTALL_PENDING" 2>/dev/null || true)
+                    rc=0; ( main ) >/dev/null 2>&1 || rc=$?
+                    [[ $rc != 0 && ! -e $WORK_DIR/unexpected-preflight &&
+                       ! -e $WORK_DIR/unexpected-uninstall ]] || exit 41
+                    [[ $(stat -c '%s:%y:%z' "$_LOCK_FILE" 2>/dev/null || true) == "$before_lock" &&
+                       $(stat -c '%s:%y:%z' "$_UNINSTALL_PENDING" 2>/dev/null || true) == "$before_pending" ]] || exit 42
+                    [[ $lock == no || $(<"$_LOCK_FILE") == keep-lock ]] || exit 43
+                    [[ $pending == no || $(<"$_UNINSTALL_PENDING") == keep-pending ]] || exit 44
+                done
+            done
+        done
+        for spec in 'systemd systemd' 'init openrc' 'openrc-init openrc'; do
+            read -r pid1 tools <<< "$spec"
+            printf 'default\n' > "$_X2G_ROOT/run/openrc/softlevel"
+            _G_INIT_SYS=''
+            platform_detect_init >/dev/null 2>&1 || exit 45
+            if [[ $tools == systemd ]]; then [[ $_G_INIT_SYS == systemd ]] || exit 46;
+            else [[ $_G_INIT_SYS == openrc ]] || exit 47; fi
+        done
+    ''')
+
+
+def test_init_failure_return_blocks_all_startup_entries():
+    run_bash(r'''
+        source ./xray_2go.sh
+        check_root() { :; }
+        platform_detect_init() { return 7; }
+        _transaction_lock_acquire() { touch "$WORK_DIR/unexpected-lock"; return 1; }
+        with_lock() { touch "$WORK_DIR/unexpected-lock"; return 1; }
+        mkdir -p "$WORK_DIR"
+        prompt() { printf -v "$2" y; }
+        if main >/dev/null 2>&1; then exit 41; fi
+        if module_xray_uninstall >/dev/null 2>&1; then exit 42; fi
+        : > "$_UNINSTALL_PENDING"
+        prompt() { printf -v "$2" 1; }
+        if main >/dev/null 2>&1; then exit 43; fi
+        [[ ! -e $WORK_DIR/unexpected-lock ]] || exit 44
+        check_root() { exit 45; }
+        main --help >/dev/null 2>&1 || exit 46
+    ''')
+
+
+def test_service_health_requires_consecutive_active_samples():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        is_systemd() { return 0; }
+        sleeps=0 probes=0
+        sleep() { [[ $1 == 1 ]]; sleeps=$((sleeps+1)); }
+        svc_exec() {
+            [[ $1 == status && $2 == "$_SVC_TUNNEL" ]]
+            probes=$((probes+1))
+            [[ ${samples[probes-1]} == active ]]
+        }
+        systemctl() { printf 'RAW_TUNNEL_DIAGNOSTICS\n'; }
+        journalctl() { printf 'RAW_TUNNEL_DIAGNOSTICS\n'; }
+        samples=(active failed failed)
+        if svc_verify_health "$_SVC_TUNNEL" 3; then exit 41; fi
+        [[ $probes == 3 && $sleeps == 3 ]]
+        samples=(failed active failed active active)
+        sleeps=0 probes=0
+        svc_verify_health "$_SVC_TUNNEL" 5
+        [[ $probes == 5 && $sleeps == 5 ]]
+        samples=(active active)
+        sleeps=0 probes=0
+        if svc_verify_health "$_SVC_TUNNEL" 1; then exit 42; fi
+        [[ $probes == 1 && $sleeps == 1 ]]
+        sleeps=0 probes=0
+        if svc_verify_health "$_SVC_TUNNEL" 0; then exit 43; fi
+        [[ $probes == 0 && $sleeps == 0 ]]
+        svc_exec_mut() { [[ $1 == enable || $1 == start ]]; }
+        svc_enable_start_verify "$_SVC_TUNNEL" 0 required
+        [[ $probes == 0 && $sleeps == 0 ]]
+    ''')
+    assert 'RAW_TUNNEL_DIAGNOSTICS' not in out, out
+
+
+_SYSTEMD_SCOPE_FIXTURE = r'''
+    source ./xray_2go.sh
+    set -e
+    _G_INIT_SYS=systemd
+    st_init
+    st_persist
+    _fw_scope_begin() { :; }
+    _fw_restore_managed_snapshot() { :; }
+    systemctl() {
+        case "$1" in
+            is-enabled|enable|disable) command systemctl --root="$X2G_TEST_ROOT" "$@" ;;
+            is-active) return 3 ;;
+            daemon-reload) return 0 ;;
+            show)
+                [[ $2 == -p && $3 == LoadState && $4 == --value ]] || return 89
+                [[ ! -e $_SVC_SYSTEMD_DIR/$5.service ]] || return 89
+                printf 'not-found\n' ;;
+            *) return 89 ;;
+        esac
+    }
+    mkdir -p "$_SVC_SYSTEMD_DIR"
+    printf '%s\n' '[Unit]' 'Description=Sandbox boot target' > "$_SVC_SYSTEMD_DIR/multi-user.target"
+    svc_apply_xray
+    svc_apply_tunnel
+    p_wants="$_SVC_SYSTEMD_DIR/multi-user.target.wants"
+    r_wants="$X2G_TEST_ROOT/run/systemd/system/multi-user.target.wants"
+    p="$p_wants/$name.service"
+    r="$r_wants/$name.service"
+    target="/etc/systemd/system/$name.service"
+    unit="$_SVC_SYSTEMD_DIR/$name.service"
+    mkdir -p "$p_wants" "$r_wants"
+    assert_scopes() {
+        local bits=00
+        [[ ! -L $p ]] || bits=10
+        [[ ! -L $r ]] || bits=${bits:0:1}1
+        if [[ $bits != "$1" ]]; then printf 'expected %s got %s\n' "$1" "$bits"; return 1; fi
+    }
+'''
+
+
+def test_transaction_restores_systemd_enablement_scopes_with_real_systemctl():
+    for service in ('xray2go', 'tunnel2go'):
+        for before, after in (('10', '11'), ('11', '10'), ('01', '00'), ('01', '11'), ('11', '11')):
+            result = run_bash_result(f'name={service} before={before} after={after}\n' + _SYSTEMD_SCOPE_FIXTURE + r'''
+                # Relative links in both scopes, including a relative cross-tree runtime target.
+                if [[ ${before:0:1} == 1 ]]; then ln -s "../$name.service" "$p"; fi
+                if [[ ${before:1:1} == 1 ]]; then ln -s "../../../..$target" "$r"; fi
+                assert_scopes "$before"
+                rollback=0
+                observe_link_mutation() {
+                    [[ $rollback == 1 && ( $1 == "$p" || $1 == "$r" ) ]] || return 0
+                    ! flock -n "$_SVC_LOCK_FILE" true || return 81
+                    printf '%s\n' "$1" >> "$WORK_DIR/link-mutations"
+                }
+                ln() { observe_link_mutation "${@: -1}" && command ln "$@"; }
+                rm() { observe_link_mutation "${@: -1}" && command rm "$@"; }
+                : > "$WORK_DIR/link-mutations"
+                change() {
+                    if [[ ${before:0:1} != "${after:0:1}" ]]; then
+                        local act=disable
+                        [[ ${after:0:1} == 0 ]] || act=enable
+                        svc_exec_mut "$act" "$name" || return 85
+                    fi
+                    if [[ ${before:1:1} != "${after:1:1}" ]]; then
+                        local act=disable-runtime
+                        [[ ${after:1:1} == 0 ]] || act=enable-runtime
+                        svc_exec_mut "$act" "$name" || return 85
+                    fi
+                    assert_scopes "$after" || return 86
+                    printf 'CHANGE_REACHED\n'
+                    rollback=1
+                    return 37
+                }
+                rc=0; _transaction_run 'two-scope enablement rollback' change || rc=$?
+                assert_scopes "$before"
+                [[ $rc == 37 && -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]]
+                expected=''
+                if [[ ${before:0:1} != "${after:0:1}" ]]; then expected=$p; fi
+                if [[ ${before:1:1} != "${after:1:1}" ]]; then expected=$r; fi
+                [[ $(grep -Fx -e "$p" -e "$r" "$WORK_DIR/link-mutations" || :) == "$expected" ]]
+                if [[ ${before:0:1}${after:0:1} == 11 ]]; then [[ $(readlink "$p") == "../$name.service" ]]; fi
+                if [[ ${before:1:1}${after:1:1} == 11 ]]; then [[ $(readlink "$r") == "../../../..$target" ]]; fi
+            ''')
+            assert result.returncode == 0 and 'CHANGE_REACHED' in result.stdout, (service, before, after, result.stdout)
+
+
+def test_transaction_rejects_foreign_systemd_link_evidence():
+    for service, issue in (('xray2go', 'wrong'), ('tunnel2go', 'foreign-dangling'), ('xray2go', 'regular'),
+                           ('tunnel2go', 'other-target'), ('xray2go', 'own-dangling'), ('xray2go', 'other-dangling')):
+        result = run_bash_result(f'name={service} issue={issue}\n' + _SYSTEMD_SCOPE_FIXTURE + r'''
+            case "$issue" in
+                wrong) printf 'foreign\n' > "$X2G_TEST_ROOT/foreign.service"; ln -s /foreign.service "$p" ;;
+                foreign-dangling) rm "$unit"; ln -s /foreign.service "$r" ;;
+                regular) printf 'not a link\n' > "$r" ;;
+                other-target|other-dangling)
+                    # An extra dependency can be hidden by enabled or by not-found.
+                    mkdir "$_SVC_SYSTEMD_DIR/other.target.wants"
+                    other="$_SVC_SYSTEMD_DIR/other.target.wants/$name.service"
+                    ln -s "$target" "$other"
+                    if [[ $issue == other-target ]]; then ln -s "$target" "$p"; else rm "$unit"; fi ;;
+                own-dangling) rm "$unit"; ln -s "$target" "$p" ;;
+            esac
+            before=$(find "$X2G_TEST_ROOT/etc/systemd" "$X2G_TEST_ROOT/run/systemd" -printf '%p %y %l\n')
+            callback() { : > "$WORK_DIR/called"; }
+            if _transaction_run 'reject foreign evidence' callback; then exit 91; fi
+            [[ ! -e $WORK_DIR/called && -z $_TXN_LOCK_FD && -z $_TXN_DIR ]]
+            [[ $(find "$X2G_TEST_ROOT/etc/systemd" "$X2G_TEST_ROOT/run/systemd" -printf '%p %y %l\n') == "$before" ]]
+        ''')
+        assert result.returncode == 0, (service, issue, result.stdout)
+
+
+def test_transaction_restores_systemd_enablement_of_originally_absent_unit():
+    for service in ('xray2go', 'tunnel2go'):
+        result = run_bash_result(f'name={service}\n' + _SYSTEMD_SCOPE_FIXTURE + r'''
+            rm "$unit"
+            change() {
+                if [[ $name == "$_SVC_XRAY" ]]; then svc_apply_xray; else svc_apply_tunnel; fi || return 85
+                svc_exec_mut enable "$name" && svc_exec_mut enable-runtime "$name" || return 86
+                assert_scopes 11 || return 87
+                printf 'CHANGE_REACHED\n'
+                return 37
+            }
+            rc=0; _transaction_run 'absent-unit rollback' change || rc=$?
+            assert_scopes 00
+            [[ $rc == 37 && ! -e $unit && -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]]
+        ''')
+        assert result.returncode == 0 and 'CHANGE_REACHED' in result.stdout, (service, result.stdout)
+
+
+def test_transaction_systemd_scope_rollback_reports_unrestored_links():
+    for fault in ('false-success', 'foreign-dangling'):
+        result = run_bash_result(f'name=tunnel2go fault={fault}\n' + _SYSTEMD_SCOPE_FIXTURE + r'''
+            if [[ $fault == false-success ]]; then ln -s "$target" "$p"; else rm "$unit"; fi
+            rm() {
+                if [[ ${@: -1} == "$r" && $fault == false-success ]]; then
+                    : > "$WORK_DIR/unlink-attempted"
+                    return 0
+                fi
+                command rm "$@"
+            }
+            change() {
+                if [[ $fault == false-success ]]; then
+                    svc_exec_mut enable-runtime "$name" || return 85
+                else
+                    svc_apply_tunnel && ln -s /foreign.service "$r" || return 86
+                fi
+                printf 'CHANGE_REACHED\n'
+                return 37
+            }
+            rc=0; _transaction_run 'unrestored links' change || rc=$?
+            [[ $rc == 1 && -n $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]]
+            if [[ $fault == false-success ]]; then
+                [[ -e $WORK_DIR/unlink-attempted && $(svc_enabled_state "$name") == enabled ]]
+                assert_scopes 11
+            else
+                [[ ! -e $unit && $(readlink "$r") == /foreign.service ]]
+            fi
+        ''')
+        assert result.returncode == 0 and 'CHANGE_REACHED' in result.stdout, (fault, result.stdout)
+
+
+_RUNTIME_ENABLED_FIXTURE = 'name=xray2go\n' + _SYSTEMD_SCOPE_FIXTURE + r'''
+    ln -s "$target" "$r"
+    fail_change() {
+        svc_exec_mut "$change" "$name" || return 84
+        if [[ $change == enable ]]; then
+            [[ $(svc_enabled_state "$name") == enabled ]] && assert_scopes 11 || return 85
+        else
+            [[ $(svc_enabled_state "$name") == disabled ]] && assert_scopes 00 || return 87
+        fi
+        printf 'CHANGE_REACHED\n'
+        return 37
+    }
+    rc=0; _transaction_run 'runtime enable rollback' fail_change || rc=$?
+    [[ $rc == 37 && $(svc_enabled_state "$name") == enabled-runtime ]]
+    [[ $_TXN_PRE_XRAY_ENABLED == 01:present && $_TXN_PRE_TUNNEL_ENABLED == 00:present ]]
+    assert_scopes 01
+    [[ $(svc_enabled_state "$_SVC_TUNNEL") == disabled ]]
+    [[ -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]]
+    printf 'RUNTIME_RESTORED\n'
+'''
+
+
+def test_transaction_restores_runtime_enable_after_disable():
+    out = run_bash('change=disable-runtime\n' + _RUNTIME_ENABLED_FIXTURE)
+    assert 'CHANGE_REACHED' in out and 'RUNTIME_RESTORED' in out, out
+
+
+def test_transaction_restores_runtime_enable_after_persistent_enable():
+    out = run_bash('change=enable\n' + _RUNTIME_ENABLED_FIXTURE)
+    assert 'CHANGE_REACHED' in out and 'RUNTIME_RESTORED' in out, out
+
+
+def test_transaction_rejects_unknown_enablement_before_callback():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        is_systemd() { return 0; }
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_persist
+        printf 'old-config' > "$CONFIG_FILE"
+        printf 'ufw:23456/tcp\n' > "$_FW_RULES_FILE"
+        printf '23456/tcp\n' > "$_FW_PORTS_FILE"
+        files=("$STATE_FILE" "$CONFIG_FILE" "$_FW_RULES_FILE" "$_FW_PORTS_FILE")
+        for file in "${files[@]}"; do cp "$file" "$file.before"; done
+        systemctl() {
+            case "$1" in
+                is-enabled)
+                    # Reject either service, including after a valid first query.
+                    if [[ $2 != $rejected ]]; then printf 'disabled\n'; return 1; fi
+                    printf '%s' "$raw"
+                    return "$raw_rc" ;;
+                is-active) return 3 ;;
+                *) : > "$WORK_DIR/unexpected-service-mutation"; return 99 ;;
+            esac
+        }
+        mutate() {
+            : > "$WORK_DIR/unexpected-callback"
+            svc_exec_mut enable "$_SVC_XRAY"
+            printf 'bad' > "$CONFIG_FILE"
+            st_set '.argo.enabled=true'
+            st_persist
+            fw_reconcile
+        }
+        for rejected in "$_SVC_XRAY" "$_SVC_TUNNEL"; do
+            for raw in unknown '' masked masked-runtime static indirect generated linked linked-runtime alias transient bad-state; do
+                raw_rc=0
+                case "$raw" in masked*|unknown|bad-state) raw_rc=1 ;; esac
+                if _transaction_run 'unsupported enablement' mutate; then exit 41; fi
+                [[ $_TXN_ACTIVE == 0 && -z $_TXN_DIR && -z $_FW_SCOPE_DIR && -z $_TXN_LOCK_FD ]]
+                [[ ! -e $WORK_DIR/unexpected-callback && ! -e $WORK_DIR/unexpected-service-mutation ]]
+                [[ -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]]
+                flock -n "$_LOCK_FILE" true
+                for file in "${files[@]}"; do cmp -s "$file" "$file.before"; done
+            done
+        done
+    ''', timeout=45)
+
+
+def test_service_enablement_exact_state_and_boolean_contract():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        is_systemd() { return 0; }
+        systemctl() { [[ $1 == is-enabled && $2 == "$_SVC_XRAY" ]]; printf '%s' "$raw"; return "$raw_rc"; }
+        for raw in enabled enabled-runtime disabled not-found; do
+            raw_rc=0 expected=$raw bool_rc=0
+            case "$raw" in
+                disabled) raw_rc=1 bool_rc=1 ;;
+                not-found) raw_rc=4 expected=disabled bool_rc=1 ;;
+            esac
+            [[ $(svc_enabled_state "$_SVC_XRAY") == "$expected" ]]
+            rc=0; svc_is_enabled "$_SVC_XRAY" || rc=$?
+            [[ $rc == "$bool_rc" ]]
+            rc=0; svc_enabled_status "$_SVC_XRAY" || rc=$?
+            [[ $rc == "$bool_rc" ]]
+        done
+        for raw in '' enabled disabled not-found; do
+            raw_rc=126
+            if svc_enabled_state "$_SVC_XRAY"; then exit 42; else [[ $? == 2 ]]; fi
+        done
+        is_systemd() { return 1; }
+        is_openrc() { return 0; }
+        rc-update() { [[ $1 == show && $2 == default ]]; printf '%s\n' "$runlevel"; return "$query_rc"; }
+        query_rc=0 runlevel='xray2go | default'
+        [[ $(svc_enabled_state "$_SVC_XRAY") == enabled ]]
+        svc_is_enabled "$_SVC_XRAY"
+        runlevel='peer | default'
+        [[ $(svc_enabled_state "$_SVC_XRAY") == disabled ]]
+        if svc_is_enabled "$_SVC_XRAY"; then exit 43; else [[ $? == 1 ]]; fi
+        query_rc=1
+        if svc_enabled_state "$_SVC_XRAY"; then exit 44; else [[ $? == 2 ]]; fi
+    ''')
+
+
+def test_service_rollback_rejects_unknown_and_verifies_enablement():
+    run_bash('name=xray2go\n' + _SYSTEMD_SCOPE_FIXTURE + r'''
+        svc_enabled_state() { printf '%s' "$current"; }
+        ln() { : > "$WORK_DIR/ln-called"; return 0; }
+        current=unknown
+        if _transaction_restore_service "$name" 0 01:present; then exit 45; fi
+        [[ ! -e $WORK_DIR/ln-called ]]
+        current=enabled  # Disagrees with both missing links.
+        if _transaction_restore_service "$name" 0 01:present; then exit 46; fi
+        [[ ! -e $WORK_DIR/ln-called ]]
+        current=disabled
+        if _transaction_restore_service "$name" 0 unknown; then exit 46; fi
+        [[ ! -e $WORK_DIR/ln-called ]]
+        # A claimed success without creating the requested link must fail verification.
+        if _transaction_restore_service "$name" 0 01:present; then exit 47; fi
+        [[ -e $WORK_DIR/ln-called && ! -L $r ]]
+    ''')
+
+
+def test_service_enablement_confirms_empty_missing_unit_output():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        is_systemd() { return 0; }
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_persist
+        systemctl() {
+            case "$*" in
+                "is-enabled $_SVC_XRAY"|"is-enabled $_SVC_TUNNEL") return "$raw_rc" ;;
+                "show -p LoadState --value $_SVC_XRAY"|"show -p LoadState --value $_SVC_TUNNEL")
+                    printf '%s' "$load_state"; return "$show_rc" ;;
+                'is-active --quiet '*) return 4 ;;
+                *) exit 81 ;;
+            esac
+        }
+        callback() {
+            [[ $_TXN_PRE_XRAY_ENABLED == 00:absent && $_TXN_PRE_TUNNEL_ENABLED == 00:absent ]]
+            : > "$WORK_DIR/callback"
+        }
+        for raw_rc in 1 4; do
+            load_state=not-found show_rc=0
+            [[ $(svc_enabled_state "$_SVC_XRAY") == disabled ]]
+            _transaction_run 'confirmed missing' callback
+            [[ -e $WORK_DIR/callback ]]
+            rm "$WORK_DIR/callback"
+            for load_state in not-found loaded masked ''; do
+                show_rc=0
+                [[ $load_state != not-found ]] || show_rc=1
+                if _transaction_run 'unconfirmed missing' callback; then exit 82; fi
+                [[ ! -e $WORK_DIR/callback && $_TXN_ACTIVE == 0 && -z $_TXN_DIR && -z $_TXN_LOCK_FD ]]
+                [[ -z $(find "$WORK_DIR" -maxdepth 1 -name '.txn_*' -print) ]]
+                flock -n "$_LOCK_FILE" true
+            done
+        done
+    ''', timeout=40)
+
 
 def main():
     from probe_matrix import run_probe_matrix
