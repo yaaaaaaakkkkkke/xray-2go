@@ -6345,11 +6345,24 @@ check_argo() {
 # ── 主菜单 ────────────────────────────────────────────────────────────────────
 
 _deployment_state() {
-    local _status=0
+    local _status=0 _load_state
     _svc_runtime_state "${_SVC_XRAY}" || _status=$?
     case "${_status}" in
         0) printf 'running' ;;
-        1) printf 'stopped' ;;
+        1)
+            # systemd v252 can return 3 for a missing unit as well as an inactive one.
+            if ! is_systemd || check_xray_install; then
+                printf 'stopped'
+            elif _load_state=$(systemctl show --property=LoadState --value "${_SVC_XRAY}.service" 2>/dev/null); then
+                case "${_load_state}" in
+                    not-found) printf 'uninstalled' ;;
+                    loaded|masked|merged) printf 'stopped' ;;
+                    *) printf 'unknown' ;;
+                esac
+            else
+                printf 'unknown'
+            fi
+            ;;
         3) if check_xray_install; then printf 'stopped'; else printf 'uninstalled'; fi ;;
         *) printf 'unknown' ;;
     esac

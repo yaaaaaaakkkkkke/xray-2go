@@ -2597,9 +2597,18 @@ def test_deployment_status_agrees_across_menu_workbench_and_first_deploy():
         source ./xray_2go.sh
         st_init || exit 1
         _G_INIT_SYS=systemd
-        unit_present=0
-        svc_exec() { return "$query_rc"; }
-        systemctl() { [[ $1 == cat && $unit_present == 1 ]]; }
+        unit_present=0 load_state=not-found show_rc=0
+        systemctl() {
+            case "$*" in
+                'is-active --quiet xray2go') return "$query_rc" ;;
+                'cat xray2go') [[ $unit_present == 1 ]] ;;
+                'show --property=LoadState --value xray2go.service')
+                    printf '%s\n' "$load_state"
+                    return "$show_rc" ;;
+                *) return 99 ;;
+            esac
+        }
+        rc-service() { [[ $* == 'xray2go status' ]] && return "$query_rc"; return 99; }
         preset_apply_reality_tcp_default() { :; }
         install_plan_validate() { :; }
         module_xray_install_core() { printf 'INSTALL_ATTEMPT=%s\n' "$case_name"; return 1; }
@@ -2615,6 +2624,14 @@ def test_deployment_status_agrees_across_menu_workbench_and_first_deploy():
         case_name=systemd_running query_rc=0; observe
         case_name=systemd_absent query_rc=4; observe
         case_name=systemd_unit_only unit_present=1; observe
+        case_name=systemd_v252_absent query_rc=3 unit_present=0; observe
+        case_name=systemd_v252_loaded load_state=loaded; observe
+        case_name=systemd_v252_failed_query load_state=not-found show_rc=1; observe
+        case_name=systemd_v252_empty_query load_state='' show_rc=0; observe
+        mkdir -p "$WORK_DIR" || exit 1
+        touch "$CONFIG_FILE" || exit 1
+        case_name=systemd_v252_config_only load_state=not-found; observe
+        rm "$CONFIG_FILE" || exit 1
         _G_INIT_SYS=openrc
         case_name=openrc_absent query_rc=1; observe
         mkdir -p "$_SVC_OPENRC_DIR"
@@ -2623,13 +2640,18 @@ def test_deployment_status_agrees_across_menu_workbench_and_first_deploy():
         case_name=openrc_stopped query_rc=3; observe
     ''')
     assert re.findall(r'^INSTALL_ATTEMPT=(.*)$', out, re.MULTILINE) == [
-        'systemd_absent', 'openrc_absent',
+        'systemd_absent', 'systemd_v252_absent', 'openrc_absent',
     ], out
     for case, status, label, rc in [
         ('systemd_unknown', 'unknown', 'unknown', 4),
         ('systemd_running', 'running', 'running', 0),
         ('systemd_absent', 'uninstalled', 'not installed', 2),
         ('systemd_unit_only', 'stopped', 'stopped', 1),
+        ('systemd_v252_absent', 'uninstalled', 'not installed', 2),
+        ('systemd_v252_loaded', 'stopped', 'stopped', 1),
+        ('systemd_v252_failed_query', 'unknown', 'unknown', 4),
+        ('systemd_v252_empty_query', 'unknown', 'unknown', 4),
+        ('systemd_v252_config_only', 'stopped', 'stopped', 1),
         ('openrc_absent', 'uninstalled', 'not installed', 2),
         ('openrc_unknown', 'unknown', 'unknown', 4),
         ('openrc_stopped', 'stopped', 'stopped', 1),
