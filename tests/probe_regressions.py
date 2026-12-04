@@ -974,7 +974,8 @@ PYZIP
             case "$*" in
                 'is-active --quiet xray2go') fake_status ;;
                 'show --property=LoadState --value xray2go.service')
-                    printf '%s\n' "${load_state:-loaded}" ;;
+                    printf '%s\n' "${load_state:-loaded}"
+                    return "${load_rc:-0}" ;;
                 'show --property=ActiveState --value xray2go.service')
                     [ "${active_state:-inactive}" != bus-error ] || return 1
                     printf '%s\n' "${active_state:-inactive}" ;;
@@ -1049,14 +1050,16 @@ PYZIP
         module_dispatch xray upgrade
         cmp "$XRAY_BIN" "$fixture/new"
         test "$(tail -n 1 "$fixture/events")" = 26.11.9
-        cp -p "$fixture/current" "$XRAY_BIN"
         rm "$fixture/running"
-        : > "$fixture/events"
-        module_dispatch xray upgrade
-        cmp "$XRAY_BIN" "$fixture/new"
-        test ! -e "$fixture/running"
-        cmp "$CONFIG_FILE" "$fixture/config"
-        ! grep -Eq '^26\.' "$fixture/events" || exit 1
+        for inactive_load_state in loaded masked merged; do
+            cp -p "$fixture/current" "$XRAY_BIN"
+            : > "$fixture/events"
+            load_state=$inactive_load_state module_dispatch xray upgrade
+            cmp "$XRAY_BIN" "$fixture/new"
+            test ! -e "$fixture/running"
+            cmp "$CONFIG_FILE" "$fixture/config"
+            ! grep -Eq '^26\.' "$fixture/events" || exit 1
+        done
 
         check_refused_status() {
             cp -p "$fixture/current" "$XRAY_BIN"
@@ -1072,6 +1075,7 @@ PYZIP
         for status_rc in 1 4 126; do check_refused_status; done
         status_rc=3
         load_state=not-found check_refused_status
+        load_rc=1 check_refused_status
         active_state=activating check_refused_status
         active_state=bus-error check_refused_status
 
@@ -3309,6 +3313,56 @@ def test_config_detects_wildcard_listen_conflicts_by_transport():
     ''')
     assert result.returncode == 0, result.stdout
     assert 'LISTENER_CONFLICT_TESTS_PASSED' in result.stdout
+
+
+def test_firewall_reconcile_warns_and_skips_invalid_managed_records():
+    result = run_bash_result(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        export LC_ALL=C.UTF-8
+        printf '%b' 'unknown:8443/tcp\nufw:65536/tcp\nbad\xff\n' > "$WORK_DIR/skipped"
+        cp "$WORK_DIR/skipped" "$_FW_RULES_FILE"
+        printf '%b' 'ufw:443/tcp\nufw:443/tcp\nufw:5353/udp' >> "$_FW_RULES_FILE"
+        fw_desired_rules() { printf '8080/tcp\n'; }
+        _fw_open_port() { printf 'OPEN %s/%s\n' "$1" "$2"; }
+        _fw_close_port() {
+            _fw_unmark_rule "$3" "$1" "$2" || return 1
+            printf 'CLOSE %s:%s/%s\n' "$3" "$1" "$2"
+        }
+        fw_reconcile
+        test "$(<"$_FW_PORTS_FILE")" = 8080
+        cmp -s "$_FW_RULES_FILE" "$WORK_DIR/skipped"
+    ''')
+    assert result.returncode == 0, result.stdout
+    assert '[WARN]' in result.stdout and '跳过' in result.stdout
+    assert [line for line in result.stdout.splitlines() if line.startswith(('OPEN ', 'CLOSE '))] == [
+        'CLOSE ufw:443/tcp', 'CLOSE ufw:5353/udp', 'OPEN 8080/tcp',
+    ], result.stdout
+
+
+def test_firewall_reconcile_warns_and_skips_unusable_managed_record():
+    for read_fault in ('partial', 'binary'):
+        result = run_bash_result(f'fault={read_fault}\n' + r'''
+            source ./xray_2go.sh
+            set -e
+            mkdir -p "$WORK_DIR"
+            printf 'ufw:443/tcp\nufw:8443/tcp\n' > "$_FW_RULES_FILE"
+            case "$fault" in
+                partial) tr() { printf 'ufw:443/tcp\n'; return 1; } ;;
+                binary) printf '%b' 'ufw:80\000/tcp\n' >> "$_FW_RULES_FILE" ;;
+            esac
+            cp "$_FW_RULES_FILE" "$WORK_DIR/original"
+            fw_desired_rules() { printf '8080/tcp\n'; }
+            _fw_open_port() { printf 'OPEN %s/%s\n' "$1" "$2"; }
+            _fw_close_port() { printf 'CLOSE %s:%s/%s\n' "$3" "$1" "$2"; }
+            fw_reconcile
+            test "$(<"$_FW_PORTS_FILE")" = 8080
+            cmp -s "$_FW_RULES_FILE" "$WORK_DIR/original"
+        ''')
+        assert result.returncode == 0, (read_fault, result.stdout)
+        assert '[WARN]' in result.stdout and '跳过' in result.stdout, (read_fault, result.stdout)
+        assert 'OPEN 8080/tcp' in result.stdout and 'CLOSE ' not in result.stdout, result.stdout
 
 
 def test_firewall_reconcile_preserves_rules_on_plugin_port_failure():
@@ -8194,7 +8248,14 @@ source ./xray_2go.sh
 st_init >/dev/null
 is_systemd() { return 0; }
 is_openrc() { return 1; }
-systemctl() { [[ "$1" == cat && "$unit_present" == true ]]; }
+systemctl() {
+    case "$*" in
+        'cat xray2go') [[ $unit_present == true ]] ;;
+        'show --property=LoadState --value xray2go.service')
+            [[ -n ${load_state:-} ]] && printf '%s\n' "$load_state" ;;
+        *) return 99 ;;
+    esac
+}
 unit_present=false
 clear() { :; }
 _pause() { :; }
@@ -8228,8 +8289,11 @@ menu <<< 0
 printf '%s\n' UNKNOWN
 status=1
 menu <<< 0
-printf '%s\n' ROUTES
+printf '%s\n' AMBIGUOUS
 status=3
+load_state=masked menu <<< 0
+load_state=merged menu <<< 0
+printf '%s\n' ROUTES
 _menu_render() { :; }
 _menu_nodes() { echo nodes; }
 module_dispatch() { printf 'route=%s\n' "$*"; }
@@ -8238,7 +8302,9 @@ menu <<< $'1\n2\n1\n0\n3\n1\n\n2\n3\n4\n5\n12\n0'
     plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
     first, installed = plain.split('FIRST\n', 1)[1].split('INSTALLED\n', 1)
     installed, unknown = installed.split('UNKNOWN\n', 1)
-    unknown, routes = unknown.split('ROUTES\n', 1)
+    unknown, ambiguous = unknown.split('AMBIGUOUS\n', 1)
+    ambiguous, routes = ambiguous.split('ROUTES\n', 1)
+    assert ambiguous.count('Xray-2go 控制台') == 2 and ambiguous.count('已安装 · 未运行') == 2, ambiguous
     assert_true('1. 快速部署 Reality' in first and '3. 自定义部署' in first, first)
     assert_true('Xray-2go 控制台' in installed and '运行中' in installed, installed)
     for detail in ['argo.example.com', '2001:db8::42', '61107']:

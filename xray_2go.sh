@@ -593,9 +593,33 @@ atomic_write_secret_with_backup() {
 }
 
 # ── 文件锁（串行化所有 read-modify-write）────────────────────────────────────
+_transaction_lock_acquire() {
+    command -v flock >/dev/null 2>&1 || return 1
+    mkdir -p "$(dirname "${_LOCK_FILE}")" || return 1
+    exec {_TXN_LOCK_FD}>"${_LOCK_FILE}" || return 1
+    flock -x "${_TXN_LOCK_FD}" || {
+        eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
+        _TXN_LOCK_FD=""
+        return 1
+    }
+}
+
+_transaction_lock_release() {
+    [ -n "${_TXN_LOCK_FD:-}" ] || return 0
+    if [ "${_TXN_LOCK_BORROWED}" -eq 0 ]; then
+        flock -u "${_TXN_LOCK_FD}" 2>/dev/null || true
+    fi
+    eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
+    _TXN_LOCK_FD="" _TXN_LOCK_BORROWED=0
+}
+
+_deployment_lock_in_scope() {
+    [ "${_TXN_ACTIVE:-0}" -eq 1 ] || [ -n "${_TXN_LOCK_FD}" ]
+}
+
 with_lock() {
     local _fn="$1"; shift
-    if [ "${_TXN_ACTIVE:-0}" -eq 1 ] || [ -n "${_TXN_LOCK_FD}" ]; then
+    if _deployment_lock_in_scope; then
         "${_fn}" "$@"
         return $?
     fi
@@ -832,7 +856,7 @@ cforigin_print_cloudflare_hint() {
 
 _st_persist_inner() {
     local _json
-    [ ! -e "${_UNINSTALL_PENDING}" ] || { log_error "卸载待继续，拒绝写入状态"; return 1; }
+    ! _uninstall_pending || { log_error "卸载待继续，拒绝写入状态"; return 1; }
     _st_check_disk_state || return 1
     _json=$(printf '%s\n' "${_G_STATE}" | jq . 2>/dev/null) \
         || { log_error "state 序列化失败"; return 1; }
@@ -1056,7 +1080,7 @@ _st_read_object() {
 
 _st_restore_backup() {
     local _backup="$1" _restored _damaged
-    [ ! -e "${_UNINSTALL_PENDING}" ] || return 1
+    ! _uninstall_pending || return 1
     if _st_read_object "${STATE_FILE}" >/dev/null; then
         log_error "状态文件已被其他进程恢复，请重新运行"
         return 1
@@ -2230,8 +2254,59 @@ _fw_read_managed() {
     grep -E '^[0-9]+$' "${_FW_PORTS_FILE}" 2>/dev/null | sort -un || true
 }
 
+# 同步跳过无法确认的记录；卸载必须先验证整份记录，才能删除任何规则。
 _fw_read_managed_rules() {
-    grep -E '^[a-z0-9_]+:[0-9]+/(tcp|udp)$' "${_FW_RULES_FILE}" 2>/dev/null | sort -u || true
+    local _mode="${1:-skip}" _data _rule _port _invalid=0
+    local -a _rules=()
+    local -A _seen=()
+    if [ ! -e "${_FW_RULES_FILE}" ] && [ ! -L "${_FW_RULES_FILE}" ]; then return 0; fi
+    # 保留末尾换行，并在 Bash 丢弃 NUL 之前识别二进制账本。
+    if [ ! -f "${_FW_RULES_FILE}" ] || [ -L "${_FW_RULES_FILE}" ] ||
+       ! _data=$(LC_ALL=C tr '\000' '\001' < "${_FW_RULES_FILE}" && printf '.'); then
+        if [ "${_mode}" = strict ]; then
+            log_error "防火墙归属账本无法完整读取，已保留记录，请修复后重试"
+            return 1
+        fi
+        log_warn "防火墙托管记录无法完整读取，已跳过记录"
+        return 0
+    fi
+    _data=${_data%.}
+    if [[ ${_data} == *$'\001'* ]]; then
+        # 文本工具无法可靠保留二进制行，不使用这份账本推断归属。
+        _invalid=1
+    else
+        while [ -n "${_data}" ]; do
+            _rule=${_data%%$'\n'*}
+            if [[ ${_data} == *$'\n'* ]]; then _data=${_data#*$'\n'}; else _data=''; fi
+            _port=${_rule#*:}; _port=${_port%/*}
+            if ! [[ ${_rule} =~ ^(ufw|firewalld|nft|iptables|ip6tables6):[0-9]+/(tcp|udp)$ ]] ||
+               ! val_port "${_port}" >/dev/null 2>&1; then
+                _invalid=1
+                continue
+            fi
+            if [ -z "${_seen[${_rule}]:-}" ]; then
+                _seen[${_rule}]=1
+                _rules+=("${_rule}")
+            fi
+        done
+    fi
+    if [ "${_invalid}" -eq 1 ]; then
+        if [ "${_mode}" = strict ]; then
+            log_error "防火墙归属账本内容无效，已保留记录，请修复后重试"
+            return 1
+        fi
+        log_warn "防火墙托管记录含无效内容，已跳过无法确认的记录"
+    fi
+    [ "${#_rules[@]}" -ne 0 ] || return 0
+    # 保留同步顺序；排序失败时仍可使用已完整校验的记录。
+    if [ "${_mode}" != strict ]; then
+        if _data=$(printf '%s\n' "${_rules[@]}" | LC_ALL=C sort); then
+            printf '%s\n' "${_data}"
+            return $?
+        fi
+        log_warn "防火墙托管记录排序失败，按账本顺序继续"
+    fi
+    printf '%s\n' "${_rules[@]}"
 }
 
 _fw_mark_rule() {
@@ -2246,7 +2321,7 @@ _fw_unmark_rule() {
     local _backend="$1" _port="$2" _proto="${3:-tcp}" _tmp
     [ -f "${_FW_RULES_FILE}" ] || return 0
     _tmp=$(tmp_file "fw_rules_XXXXXX") || return 1
-    grep -Fvx "${_backend}:${_port}/${_proto}" "${_FW_RULES_FILE}" > "${_tmp}" 2>/dev/null || [ "$?" -eq 1 ] || return 1
+    LC_ALL=C grep -Fvx "${_backend}:${_port}/${_proto}" "${_FW_RULES_FILE}" > "${_tmp}" 2>/dev/null || [ "$?" -eq 1 ] || return 1
     mv "${_tmp}" "${_FW_RULES_FILE}" 2>/dev/null
 }
 
@@ -2683,40 +2758,17 @@ _fw_restore_managed_snapshot() {
 
 fw_force_cleanup() {
     log_step "清理 xray2go 托管防火墙规则..."
-    local _data='' _rule _rp _rb _rproto _failed=0
-    local -a _rules=()
-    local -A _seen=()
-    if [ -e "${_FW_RULES_FILE}" ] || [ -L "${_FW_RULES_FILE}" ]; then
-        # 将 NUL 转成规则语法不接受的字节；末尾标记保留换行，且只在完整读取后输出。
-        if [ ! -f "${_FW_RULES_FILE}" ] || [ -L "${_FW_RULES_FILE}" ] ||
-           ! _data=$(LC_ALL=C tr '\000' '\001' < "${_FW_RULES_FILE}" && printf '.'); then
-            log_error "防火墙归属账本无法完整读取，已保留记录，请修复后重试"
-            return 1
-        fi
-        _data=${_data%.}
-        while [ -n "${_data}" ]; do
-            _rule=${_data%%$'\n'*}
-            if [[ ${_data} == *$'\n'* ]]; then _data=${_data#*$'\n'}; else _data=''; fi
-            _rp=${_rule#*:}; _rp=${_rp%/*}
-            if ! [[ ${_rule} =~ ^(ufw|firewalld|nft|iptables|ip6tables6):[0-9]+/(tcp|udp)$ ]] ||
-               ! val_port "${_rp}" >/dev/null 2>&1; then
-                log_error "防火墙归属账本内容无效，已保留记录，请修复后重试"
-                return 1
-            fi
-            if [ -z "${_seen[${_rule}]:-}" ]; then
-                _seen[${_rule}]=1
-                _rules+=("${_rule}")
-            fi
-        done
-    fi
-    if [ -s "${_FW_PORTS_FILE}" ] && [ "${#_rules[@]}" -eq 0 ]; then
+    local _rules _rule _rp _rb _rproto _failed=0
+    _rules=$(_fw_read_managed_rules strict) || return 1
+    if [ -s "${_FW_PORTS_FILE}" ] && [ -z "${_rules}" ]; then
         log_warn "旧端口记录无法确认规则归属，已保留对应的防火墙规则"
     fi
-    for _rule in "${_rules[@]}"; do
+    while IFS= read -r _rule; do
+        [ -n "${_rule}" ] || continue
         _rb=${_rule%%:*}
         _rp=${_rule#*:}; _rproto=${_rp#*/}; _rp=${_rp%/*}
         _fw_close_port "${_rp}" "${_rproto}" "${_rb}" || _failed=1
-    done
+    done <<< "${_rules}"
     [ "${_failed}" -eq 0 ] || return 1
     rm -f "${_FW_PORTS_FILE}" "${_FW_RULES_FILE}" || return 1
     log_ok "防火墙规则清理完成"
@@ -2833,6 +2885,18 @@ _svc_runtime_state() {
     return 2
 }
 
+# systemd is-active exit 3 may mean an absent unit. LoadState does not prove inactivity.
+# 0 recognized unit, 2 unknown, 3 absent.
+_svc_systemd_unit_presence() {
+    local _name="$1" _load
+    _load=$(systemctl show --property=LoadState --value "${_name}.service" 2>/dev/null) || return 2
+    case "${_load}" in
+        loaded|masked|merged) return 0 ;;
+        not-found) return 3 ;;
+        *) return 2 ;;
+    esac
+}
+
 svc_status() {
     local _status=0
     _svc_runtime_state "$1" || _status=$?
@@ -2906,6 +2970,19 @@ _svc_with_lock() {
     else
         "$@"
     fi
+}
+
+_svc_openrc_confirm_stopped() {
+    local _name="$1" _may_have_started="$2" _status=0
+    _svc_runtime_state "${_name}" || _status=$?
+    case "${_status}" in
+        1) return 0 ;;
+        3) [ -z "${_may_have_started}" ]; return $? ;;
+    esac
+    svc_exec_mut stop "${_name}" >/dev/null 2>&1 || true
+    _status=0
+    _svc_runtime_state "${_name}" || _status=$?
+    [ "${_status}" -eq 1 ]
 }
 
 _svc_write_file() {
@@ -3273,26 +3350,6 @@ _transaction_collect_artifacts() {
     done
 }
 
-_transaction_lock_acquire() {
-    command -v flock >/dev/null 2>&1 || return 1
-    mkdir -p "$(dirname "${_LOCK_FILE}")" || return 1
-    exec {_TXN_LOCK_FD}>"${_LOCK_FILE}" || return 1
-    flock -x "${_TXN_LOCK_FD}" || {
-        eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
-        _TXN_LOCK_FD=""
-        return 1
-    }
-}
-
-_transaction_lock_release() {
-    [ -n "${_TXN_LOCK_FD:-}" ] || return 0
-    if [ "${_TXN_LOCK_BORROWED}" -eq 0 ]; then
-        flock -u "${_TXN_LOCK_FD}" 2>/dev/null || true
-    fi
-    eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
-    _TXN_LOCK_FD="" _TXN_LOCK_BORROWED=0
-}
-
 _transaction_snapshot_file() {
     local _p="$1" _i="$2" _exists=0
     if [ -e "${_p}" ] || [ -L "${_p}" ]; then
@@ -3319,7 +3376,7 @@ _transaction_begin() {
         return 1
     }
     _TXN_OPENRC_STARTS=()
-    if [ -e "${_UNINSTALL_PENDING}" ]; then
+    if _uninstall_pending; then
         log_error "卸载未完成，请先用首页继续卸载"
         _transaction_lock_release
         return 1
@@ -3564,21 +3621,6 @@ _transaction_record_openrc_start() {
     fi
 }
 
-_transaction_confirm_openrc_stopped() {
-    local _name="$1" _was_active="$2" _status=0
-    # Do not stop a service that may have been active before the transaction.
-    [ "${_was_active}" = 0 ] || return 1
-    _svc_runtime_state "${_name}" || _status=$?
-    case "${_status}" in
-        1) return 0 ;;
-        3) [ -z "${_TXN_OPENRC_STARTS[${_name}]:-}" ]; return $? ;;
-    esac
-    svc_exec_mut stop "${_name}" >/dev/null 2>&1 || true
-    _status=0
-    _svc_runtime_state "${_name}" || _status=$?
-    [ "${_status}" -eq 1 ]
-}
-
 _transaction_restore_openrc_before_files() {
     local _failed=0 _service _was_active _was_enabled _is_enabled
     # Reverse startup order. Include an unstarted service: enable may have failed after changing its runlevel.
@@ -3588,7 +3630,9 @@ _transaction_restore_openrc_before_files() {
             "${_SVC_TUNNEL}") _was_active=${_TXN_PRE_TUNNEL_ACTIVE}; _was_enabled=${_TXN_PRE_TUNNEL_ENABLED} ;;
         esac
         [ "${_was_active}" = 1 ] && continue
-        if ! _transaction_confirm_openrc_stopped "${_service}" "${_was_active}"; then
+        # Do not stop a service that may have been active before the transaction.
+        if [ "${_was_active}" != 0 ] ||
+           ! _svc_openrc_confirm_stopped "${_service}" "${_TXN_OPENRC_STARTS[${_service}]:-}"; then
             log_error "${_service} 停止状态无法确认，保留服务脚本和运行配置"
             _failed=1
         fi
@@ -5730,7 +5774,7 @@ _xray_upgrade_no_pending_rollback() {
 
 _xray_upgrade_check_current() {
     local _tag="$1" _hash="$2"
-    if [ -e "${_UNINSTALL_PENDING}" ] || [ ! -f "${CONFIG_FILE}" ] ||
+    if _uninstall_pending || [ ! -f "${CONFIG_FILE}" ] ||
         [ ! -x "${XRAY_BIN}" ] || [ -L "${XRAY_BIN}" ] ||
         [ "$(_xray_upgrade_hash "${XRAY_BIN}")" != "${_hash}" ] ||
         [ "$(_xray_binary_tag "${XRAY_BIN}")" != "${_tag}" ]; then
@@ -5782,18 +5826,12 @@ _xray_upgrade_cleanup() {
 }
 
 _xray_upgrade_service_state() {
-    local _state=0 _load _active
+    local _state=0 _active
     is_systemd || is_openrc || return 2
     _svc_runtime_state "${_SVC_XRAY}" || _state=$?
     [ "${_state}" -eq 1 ] && is_systemd || return "${_state}"
 
-    # systemd 的 is-active 可对不存在或仍在过渡中的 unit 返回 3。
-    _load=$(systemctl show --property=LoadState --value "${_SVC_XRAY}.service" 2>/dev/null) || return 2
-    case "${_load}" in
-        not-found) return 3 ;;
-        loaded|masked|merged) : ;;
-        *) return 2 ;;
-    esac
+    _svc_systemd_unit_presence "${_SVC_XRAY}" || return $?
     _active=$(systemctl show --property=ActiveState --value "${_SVC_XRAY}.service" 2>/dev/null) || return 2
     [ "${_active}" = inactive ] && return 1
     return 2
@@ -5875,7 +5913,7 @@ _xray_upgrade_locked() {
         exit "${_exit_rc}"
     ' EXIT
     _update_wait_for_go "${_control}" "${_parent}" || exit 1
-    if [ "${_TXN_ACTIVE:-0}" -ne 1 ] && [ -z "${_TXN_LOCK_FD}" ]; then
+    if ! _deployment_lock_in_scope; then
         mkdir -p "$(dirname "${_LOCK_FILE}")" || exit 1
         exec 9>"${_LOCK_FILE}" || exit 1
         _xray_upgrade_task flock -x 9 || { log_error "获取文件锁失败"; exit 1; }
@@ -5930,7 +5968,7 @@ _xray_upgrade_already_latest_locked() {
 module_xray_upgrade() {
     local _current _current_hash _latest _answer _rc=0 _launch_signal='' _control _hup_trap _parent="${BASHPID}"
     _xray_upgrade_no_pending_rollback || return 1
-    if [ -e "${_UNINSTALL_PENDING}" ] || [ ! -f "${CONFIG_FILE}" ] || [ ! -x "${XRAY_BIN}" ] || [ -L "${XRAY_BIN}" ]; then
+    if _uninstall_pending || [ ! -f "${CONFIG_FILE}" ] || [ ! -x "${XRAY_BIN}" ] || [ -L "${XRAY_BIN}" ]; then
         log_error "请先完成 Xray-2go 部署或清理，再升级内核"
         return 1
     fi
@@ -6277,13 +6315,55 @@ _uninstall_script_is_managed() {
         grep -Fqx 'main() {' "${_path}"
 }
 
+# 门禁不代表资源归属；重试仍须独立校验。
+_uninstall_pending() {
+    [ -e "${_UNINSTALL_PENDING}" ]
+}
+
+_uninstall_write_pending() {
+    : > "${_UNINSTALL_PENDING}"
+}
+
+_uninstall_finish_locked() {
+    local _remove_self="$1" _final_rc=0 _signal='' _traps
+    # 清除标记后，要么删除入口，要么持锁恢复标记再交还信号。
+    _traps=$(trap -p HUP INT TERM)
+    trap '_signal=HUP' HUP
+    trap '_signal=INT' INT
+    trap '_signal=TERM' TERM
+    if ! rm -f -- "${_UNINSTALL_PENDING}"; then
+        log_error "卸载标记清理失败: ${_UNINSTALL_PENDING}"
+        _final_rc=1
+    elif [ -n "${_signal}" ]; then
+        _final_rc=1
+    elif [ "${_remove_self}" -eq 1 ] && ! rm -f -- "${SELF_DEST}"; then
+        # rm 可能在 unlink 后被信号中断；入口已消失时不能再挂起卸载。
+        if [ -e "${SELF_DEST}" ] || [ -L "${SELF_DEST}" ]; then
+            log_error "管理脚本清理失败: ${SELF_DEST}"
+            _final_rc=1
+        fi
+    fi
+    if [ "${_final_rc}" -ne 0 ]; then
+        if ! _uninstall_pending && ! _uninstall_write_pending; then
+            log_error "无法恢复卸载标记: ${_UNINSTALL_PENDING}；请先恢复该标记"
+        fi
+        if [ "${_remove_self}" -eq 1 ]; then
+            log_error "请处理后直接运行 ${SELF_DEST}，选择继续卸载以重试"
+        fi
+    fi
+    trap - HUP INT TERM
+    eval "${_traps}"
+    if [ -n "${_signal}" ]; then kill -s "${_signal}" "${BASHPID}"; fi
+    return "${_final_rc}"
+}
+
 _module_xray_uninstall_locked() {
     local _s _ownership _domains _resume=0 _service_failed=0
-    local _backup="${SELF_DEST}.bak" _remove_self=0 _final_rc=0 _signal='' _traps
+    local _backup="${SELF_DEST}.bak" _remove_self=0
     local -a _managed_services=()
     mkdir -p "${WORK_DIR}" || return 1
     [ ! -f "${_UNINSTALL_PENDING}" ] || _resume=1
-    : > "${_UNINSTALL_PENDING}" || return 1
+    _uninstall_write_pending || return 1
     log_step "卸载中..."
     _domains=$(_uninstall_certificate_domains) || return 1
     for _s in "${_SVC_XRAY}" "${_SVC_TUNNEL}"; do
@@ -6347,41 +6427,37 @@ _module_xray_uninstall_locked() {
         log_warn "脚本 ${SELF_DEST} 归属未确认，已保留"
     fi
 
-    # 清除标记后，要么删除入口，要么持锁恢复标记再交还信号。
-    _traps=$(trap -p HUP INT TERM)
-    trap '_signal=HUP' HUP
-    trap '_signal=INT' INT
-    trap '_signal=TERM' TERM
-    if ! rm -f -- "${_UNINSTALL_PENDING}"; then
-        log_error "卸载标记清理失败: ${_UNINSTALL_PENDING}"
-        _final_rc=1
-    elif [ -n "${_signal}" ]; then
-        _final_rc=1
-    elif [ "${_remove_self}" -eq 1 ] && ! rm -f -- "${SELF_DEST}"; then
-        # rm 可能在 unlink 后被信号中断；入口已消失时不能再挂起卸载。
-        if [ -e "${SELF_DEST}" ] || [ -L "${SELF_DEST}" ]; then
-            log_error "管理脚本清理失败: ${SELF_DEST}"
-            _final_rc=1
-        fi
-    fi
-    if [ "${_final_rc}" -ne 0 ]; then
-        if [ ! -e "${_UNINSTALL_PENDING}" ] && ! : > "${_UNINSTALL_PENDING}"; then
-            log_error "无法恢复卸载标记: ${_UNINSTALL_PENDING}；请先恢复该标记"
-        fi
-        if [ "${_remove_self}" -eq 1 ]; then
-            log_error "请处理后直接运行 ${SELF_DEST}，选择继续卸载以重试"
-        fi
-    fi
-    trap - HUP INT TERM
-    eval "${_traps}"
-    if [ -n "${_signal}" ]; then kill -s "${_signal}" "${BASHPID}"; fi
-    [ "${_final_rc}" -eq 0 ] || return "${_final_rc}"
+    _uninstall_finish_locked "${_remove_self}" || return $?
     rmdir -- "${PLUGIN_DIR}" "${_CERT_DIR}" 2>/dev/null || true
     rmdir -- "${WORK_DIR}" 2>/dev/null || log_info "已保留 ${WORK_DIR} 中归属未确认的文件" || true
     log_ok "xray2go 卸载完成" || true
 }
 
 # XRAY2GO_UPDATE_HANDSHAKE=2
+# 发布前写 no-old-menu；只有原锁下恢复发布材料后才能写 rolled-back。
+# 新版关闭借用的锁描述符后写 ready，再等发布者释放原锁。
+_script_handoff_candidate_gate() {
+    local _control="$1" _rc="$2" _gate_fd
+    # 经 /proc 重开可写 fd（不是 dup），并确认部署锁路径仍指向同一个 inode。
+    if [ "${_rc}" -eq 0 ]; then
+        if ! exec {_gate_fd}<>"/proc/${BASHPID}/fd/9"; then
+            _rc=1
+        elif ! [ "/proc/${BASHPID}/fd/${_gate_fd}" -ef "${_LOCK_FILE}" ]; then
+            exec {_gate_fd}>&-
+            _rc=1
+        fi
+    fi
+    _transaction_lock_release # 借用的 fd 9 只关闭，不解锁。
+    [ "${_rc}" -eq 0 ] || return "${_rc}"
+    : > "${_control}/ready" || { exec {_gate_fd}>&-; return 1; }
+    trap 'exit 129' HUP
+    _xray_upgrade_task flock -x "${_gate_fd}" || _rc=$?
+    exec {_gate_fd}>&-
+    trap - HUP
+    [ "${_rc}" -eq 0 ] || { log_error "新版无法通过部署锁交接"; return "${_rc}"; }
+    return 0
+}
+
 # 在更新子进程中运行。EXIT 处理需要在函数返回后仍能读取暂存状态。
 _install_main_script() {
     _stage='' _release_state=none _updating=0 _creating_shortcut=0 _rotating_backup=0
@@ -6457,7 +6533,7 @@ _install_main_script() {
     _update_child=$! _update_launching=0
     wait "${_update_child}" || { log_error "获取文件锁失败"; return 1; }
     _update_child='' _release_state=held
-    [ ! -e "${_UNINSTALL_PENDING}" ] || { log_error "卸载待继续，拒绝脚本更新"; return 1; }
+    ! _uninstall_pending || { log_error "卸载待继续，拒绝脚本更新"; return 1; }
     [ -d "${_handoff}" ] || return 1
     _bin_dir=$(dirname "${SELF_DEST}")
     mkdir -p -- "${_bin_dir}" || { log_error "无法创建脚本安装目录"; return 1; }
@@ -7120,22 +7196,21 @@ check_argo() {
 # ── 主菜单 ────────────────────────────────────────────────────────────────────
 
 _deployment_state() {
-    local _status=0 _load_state
+    local _status=0
     _svc_runtime_state "${_SVC_XRAY}" || _status=$?
     case "${_status}" in
         0) printf 'running' ;;
         1)
-            # systemd v252 can return 3 for a missing unit as well as an inactive one.
             if ! is_systemd || check_xray_install; then
                 printf 'stopped'
-            elif _load_state=$(systemctl show --property=LoadState --value "${_SVC_XRAY}.service" 2>/dev/null); then
-                case "${_load_state}" in
-                    not-found) printf 'uninstalled' ;;
-                    loaded|masked|merged) printf 'stopped' ;;
+            else
+                _status=0
+                _svc_systemd_unit_presence "${_SVC_XRAY}" || _status=$?
+                case "${_status}" in
+                    0) printf 'stopped' ;;
+                    3) printf 'uninstalled' ;;
                     *) printf 'unknown' ;;
                 esac
-            else
-                printf 'unknown'
             fi
             ;;
         3) if check_xray_install; then printf 'stopped'; else printf 'uninstalled'; fi ;;
@@ -7227,7 +7302,7 @@ _menu_confirm_interrupt() {
 _menu_maintenance() {
     local _choice _MENU_ACTION_PAUSES=1
     while true; do
-        [ ! -e "${_UNINSTALL_PENDING}" ] || return 0
+        ! _uninstall_pending || return 0
         log_title '维护'
         _menu_print_action 1 '重启 Xray'
         _menu_print_action 2 '更新脚本'
@@ -9363,7 +9438,7 @@ _menu_pending_uninstall() {
 menu() {
     local _MENU_STATE _choice _MENU_HIDE_LINKS=1
     while true; do
-        if [ -e "${_UNINSTALL_PENDING}" ]; then _menu_pending_uninstall; return; fi
+        if _uninstall_pending; then _menu_pending_uninstall; return; fi
         _menu_collect_status
         if [ "${_MENU_STATE}" = uninstalled ]; then
             install_wizard_menu || return
@@ -9464,7 +9539,7 @@ main() {
         return
     fi
     check_root
-    if [ -e "${_UNINSTALL_PENDING}" ]; then
+    if _uninstall_pending; then
         [ -z "${_update_control}" ] || return 1
         [ "${_CLI_ACTION}" = menu ] || { log_error "卸载未完成，请从主菜单选择继续卸载"; return 1; }
         _menu_pending_uninstall
@@ -9475,7 +9550,7 @@ main() {
         _transaction_lock_acquire || { log_error "启动初始化需要可用的部署写锁"; return 1; }
     fi
     local _startup_rc=0
-    if [ -e "${_UNINSTALL_PENDING}" ]; then
+    if _uninstall_pending; then
         [ -z "${_update_control}" ] || return 1
         _transaction_lock_release
         if [ "${_CLI_ACTION}" = menu ]; then _menu_pending_uninstall; return $?; fi
@@ -9488,24 +9563,7 @@ main() {
         _startup_rc=$?
     fi
     if [ -n "${_update_control}" ]; then
-        local _gate_fd
-        # 经 /proc 重开可写 fd（不是 dup），并确认部署锁路径仍指向同一个 inode。
-        if [ "${_startup_rc}" -eq 0 ]; then
-            if ! exec {_gate_fd}<>"/proc/${BASHPID}/fd/9"; then
-                _startup_rc=1
-            elif ! [ "/proc/${BASHPID}/fd/${_gate_fd}" -ef "${_LOCK_FILE}" ]; then
-                exec {_gate_fd}>&-
-                _startup_rc=1
-            fi
-        fi
-        _transaction_lock_release # 借用的 fd 9 只关闭，不解锁。
-        [ "${_startup_rc}" -eq 0 ] || return "${_startup_rc}"
-        : > "${_update_control}/ready" || { exec {_gate_fd}>&-; return 1; }
-        trap 'exit 129' HUP
-        _xray_upgrade_task flock -x "${_gate_fd}" || _startup_rc=$?
-        exec {_gate_fd}>&-
-        trap - HUP
-        [ "${_startup_rc}" -eq 0 ] || { log_error "新版无法通过部署锁交接"; return "${_startup_rc}"; }
+        _script_handoff_candidate_gate "${_update_control}" "${_startup_rc}" || return $?
     else
         _transaction_lock_release
         [ "${_startup_rc}" -eq 0 ] || return "${_startup_rc}"
